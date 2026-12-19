@@ -1,0 +1,60 @@
+name: PhoneRelay
+options:
+  bundleIdPrefix: com.labnexus
+  deploymentTarget:
+    iOS: "26.2"
+  createIntermediateGroups: true
+
+targets:
+  PhoneRelay:
+    type: application
+    platform: iOS
+    sources:
+      - path: PhoneRelay
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.labnexus.phonerelay.2YQ6Y848V9
+        INFOPLIST_FILE: PhoneRelay/Info.plist
+        CODE_SIGN_ENTITLEMENTS: PhoneRelay/PhoneRelay.entitlements
+        GENERATE_INFOPLIST_FILE: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CURRENT_PROJECT_VERSION: 208
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTS_MACCATALYST: NO
+
+  # Separate SMS companion. It owns its own connection to the Digit so the
+  # dialer app stays a dialer; only one app holds the link at a time (the
+  # companion releases it when it goes to the background).
+  DigitMessages:
+    type: application
+    platform: iOS
+    sources:
+      - path: DigitMessages
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.labnexus.digitmessages
+        INFOPLIST_FILE: DigitMessages/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTS_MACCATALYST: NO
+
+schemes:
+  PhoneRelay:
+    build:
+      targets:
+        PhoneRelay: all
+    run:
+      config: Debug
+    archive:
+      config: Release
+
+  DigitMessages:
+    build:
+      targets:
+        DigitMessages: all
+    run:
+      config: Debug
+    archive:
+      config: Release

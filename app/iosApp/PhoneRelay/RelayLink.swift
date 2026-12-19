@@ -1,0 +1,1146 @@
+import Foundation
+import CoreBluetooth
+import Combine
+import CryptoKit
+import UIKit
+
+// MARK: - Link mode
+
+/// Which carrier the app uses for the relay. Bluetooth is the direct BLE link
+/// to the Digit; Wi-Fi is for rooted Android SIM phones (e.g. A04) that expose
+/// the LAN relay. The choice lives in Settings and drives the status glyph.
+/// File-backed BLE diagnostics. `iosctl`/syslog does not surface NSLog from
+/// this build, so the app writes a small log under Documents that can be pulled
+/// with `iosctl app pull`.
+func prbleLog(_ message: String) {
+    let ts = ISO8601DateFormatter().string(from: Date())
+    let line = "\(ts) \(message)\n"
+    if let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first,
+       let data = line.data(using: .utf8) {
+        let url = dir.appendingPathComponent("PhoneRelay-ble.log")
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let size = attrs[.size] as? Int, size > 128_000 {
+            try? FileManager.default.removeItem(at: url)
+        }
+        if let handle = try? FileHandle(forWritingTo: url) {
+            handle.seekToEndOfFile()
+            handle.write(data)
+            try? handle.close()
+        } else {
+            try? data.write(to: url)
+        }
+    }
+    NSLog("PRBLE %@", message)
+}
+
+enum RelayLinkMode: String, CaseIterable, Identifiable {
+    case bluetooth
+    case wifi
+
+    var id: String { rawValue }
+    var title: String { self == .bluetooth ? "Bluetooth" : "Wi-Fi" }
+
+    /// First-run default: a phone that has already seen the Digit stays on
+    /// Bluetooth; a phone paired to a Wi-Fi SIM phone keeps Wi-Fi; everything
+    /// else starts on Bluetooth.
+    static var defaultRawValue: String {
+        let defaults = UserDefaults.standard
+        if defaults.string(forKey: "com.labnexus.phonerelay.peripheral") != nil {
+            return RelayLinkMode.bluetooth.rawValue
+        }
+        let host = defaults.string(forKey: "lanSimHost") ?? ""
+        return (host.isEmpty ? RelayLinkMode.bluetooth : .wifi).rawValue
+    }
+
+    static var current: RelayLinkMode {
+        let raw = UserDefaults.standard.string(forKey: "relayLinkMode") ?? defaultRawValue
+        return RelayLinkMode(rawValue: raw) ?? .bluetooth
+    }
+}
+
+// MARK: - Wire protocol
+//
+// The SIM phone is a BLE peripheral that speaks newline-terminated text lines
+// (the same vocabulary as its RFCOMM/LAN control channel):
+//
+//   app -> device : PING | ANSWER | HANGUP | DIAL <base64(num)> | DTMF <d> |
+//                   HFKEEP 0|1 | CHAL <base64(nonce)> | AUTHOK | AUTHNO
+//   device -> app : STATE INCOMING|DIALING|ACTIVE|HELD|ENDED | PING | PONG |
+//                   ATT <device_id> <pub_b64> <sig_b64> [cert]
+//
+// Notifications arrive in 20-byte chunks; lines are reassembled here.
+
+enum RelayOp: String {
+    case ping = "PING"
+    case answer = "ANSWER"
+    case hangup = "HANGUP"
+    case dial = "DIAL"
+    case dtmf = "DTMF"
+    case hfKeep = "HFKEEP"
+    case chal = "CHAL"
+    case authOk = "AUTHOK"
+    case authNo = "AUTHNO"
+}
+
+protocol RelayLinkDelegate: AnyObject {
+    func relayLink(_ link: RelayLinkManager, ready: Bool)
+    /// Raw protocol line from the SIM phone, e.g. "STATE ACTIVE".
+    func relayLink(_ link: RelayLinkManager, line: String)
+    /// Parsed attestation response (device id, public key, signature, cert).
+    func relayLink(_ link: RelayLinkManager, attestation: [String])
+}
+
+protocol BleLinkDelegate: AnyObject {
+    func bleLink(_ link: BleLink, ready: Bool)
+    func bleLink(_ link: BleLink, line: String)
+}
+
+// MARK: - Link manager
+
+final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
+    static let shared = RelayLinkManager()
+
+    /// True once the BLE service and both characteristics are discovered and
+    /// TX notifications are enabled. Drives the Bluetooth status indicator.
+    @Published private(set) var isReady = false
+
+    weak var delegate: RelayLinkDelegate?
+    let ble = BleLink()
+
+    /// Set once the Digit has verified us (we sent AUTHOK). Control commands
+    /// must not be dropped while the link is momentarily down, or the call can
+    /// outlive the UI (observed: HANGUP lost during a mid-call BLE blip).
+    @Published private(set) var isAttested = false
+    private var pendingHangup = false
+
+    private override init() {
+        super.init()
+        ble.delegate = self
+    }
+
+    func start() {
+        prbleLog("manager.start mode=\(RelayLinkMode.current.rawValue)")
+        ble.start()
+    }
+    /// Background APNs wake: force an immediate BLE reconnect attempt.
+    func wake() {
+        prbleLog("manager.wake")
+        ble.wake()
+    }
+    func appActivated() {
+        ble.appActivated()
+    }
+    /// After a call ends, briefly release the shared BLE link so the SMS
+    /// companion (which disconnected for the call) can wake from the Digit's
+    /// advertisement, reconnect and catch up on queued SMS events. We attach
+    /// to its connection as soon as it exists, or reconnect after 3 s.
+    func yieldAfterCall() {
+        ble.yieldForCompanionWake()
+    }
+    func stop() {
+        prbleLog("manager.stop")
+        attestRetryTimer?.invalidate()
+        attestRetryTimer = nil
+        ble.stop()
+        isReady = false
+    }
+
+    @discardableResult
+    func ping() -> Bool { ble.sendLine("PING") }
+    @discardableResult
+    func answer() -> Bool { ble.sendLine("ANSWER") }
+    @discardableResult
+    func hangup() -> Bool {
+        // Never gate this on attestation: the Digit accepts control frames on
+        // any open link, and a stale `isAttested` flag here left a ringing GSM
+        // call up after a lock-screen decline. Only a down link is queued.
+        if ble.sendLine("HANGUP") { return true }
+        pendingHangup = true
+        prbleLog("hangup queued (link down)")
+        return true
+    }
+    @discardableResult
+    func dial(_ number: String) -> Bool {
+        let data = Data(number.utf8).base64EncodedString()
+        return ble.sendLine("DIAL \(data)")
+    }
+    @discardableResult
+    func dtmf(_ digit: Character) -> Bool { ble.sendLine("DTMF \(digit)") }
+    @discardableResult
+    func setKeptAlive(_ on: Bool) -> Bool { ble.sendLine(on ? "HFKEEP 1" : "HFKEEP 0") }
+
+    /// Ask the Digit to (re)request the HFP SCO link. iOS does not always
+    /// open SCO from the dualRoute audio session; the HF request at the
+    /// moment the app's route is ready is what makes the modem audio flow.
+    @discardableResult
+    func hfSco() -> Bool { ble.sendLine("HFSCO") }
+
+    /// Begin the mutual attestation: a random nonce, base64-encoded.
+    func beginAttestation() {
+        var nonce = [UInt8]()
+        nonce.reserveCapacity(32)
+        for _ in 0..<32 { nonce.append(UInt8.random(in: 0...255)) }
+        let data = Data(nonce)
+        attestNonces.append(data)
+        if attestNonces.count > 5 { attestNonces.removeFirst() }
+        lastChalAt = Date()
+        ble.sendLine("CHAL \(data.base64EncodedString())")
+    }
+
+    private var attestRetryTimer: Timer?
+    private var attestNonces: [Data] = []
+    private var lastChalAt = Date.distantPast
+
+    /// CHAL once, then retry only when no answer arrived for a long time.
+    /// The ATT reply takes several seconds over the shared BLE link; the old
+    /// 4 s timer replaced the nonce just before ATT arrived, so every signature
+    /// check failed and the app answered AUTHNO forever.
+    private func beginAttestationWithRetry() {
+        beginAttestation()
+        attestRetryTimer?.invalidate()
+        attestRetryTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            if self.isAttested || !self.isReady {
+                timer.invalidate()
+                self.attestRetryTimer = nil
+                return
+            }
+            if Date().timeIntervalSince(self.lastChalAt) < 10 { return }
+            prbleLog("attest.retry")
+            self.beginAttestation()
+        }
+    }
+    /// The Digit's provisioned Ed25519 public key (base64).
+    private let trustedDeviceKeys: Set<String> = [
+        "SOjAOe8vipavmZ6qRPZQfXlwauvwEeP/SC1nIbT/RJI="
+    ]
+
+    /// ATT <device_id> <pub_b64> <sig_b64> [cert]
+    private func handleAttestation(_ fields: [String]) {
+        guard fields.count >= 4,
+              !attestNonces.isEmpty,
+              let pubData = Data(base64Encoded: fields[2]),
+              let sigData = Data(base64Encoded: fields[3]) else {
+            // Another app sharing the BLE link can cause an ATT frame for a
+            // different CHAL/moment; ignore it and let the retry timer send a
+            // fresh CHAL instead of replying AUTHNO into the shared stream.
+            prbleLog("attestation malformed (ignored)")
+            return
+        }
+        var verified = false
+        if let key = try? Curve25519.Signing.PublicKey(rawRepresentation: pubData) {
+            // Try every recent nonce: a delayed ATT for an earlier CHAL must
+            // still verify if the timer issued a newer CHAL meanwhile.
+            for nonce in attestNonces {
+                let message = Data("PhoneRelay-attest-v1:".utf8) + nonce
+                if key.isValidSignature(sigData, for: message) {
+                    verified = true
+                    break
+                }
+            }
+        }
+        let trusted = verified && trustedDeviceKeys.contains(fields[2])
+        prbleLog("attestation device=\(fields[1]) verified=\(verified) trusted=\(trusted)")
+        if !trusted { return }
+        _ = ble.sendLine("AUTHOK")
+        isAttested = true
+        attestNonces.removeAll()
+        flushPending()
+        delegate?.relayLink(self, attestation: fields)
+    }
+
+    private func flushPending() {
+        if pendingHangup {
+            pendingHangup = false
+            _ = ble.sendLine("HANGUP")
+            prbleLog("queued HANGUP sent after re-attestation")
+        }
+    }
+
+    // MARK: BleLinkDelegate
+
+    func bleLink(_ link: BleLink, ready: Bool) {
+        prbleLog("manager.ready=\(ready)")
+        let wasReady = isReady
+        isReady = ready
+        if !ready { isAttested = false }
+        delegate?.relayLink(self, ready: ready)
+        if ready && !wasReady {
+            // Tell the Digit this is iOS before HFKEEP: it then keeps the
+            // headset COD/HFP features and waits for the iPhone AG to link.
+            _ = ble.sendLine("HELLO ios")
+            setKeptAlive(true)
+            beginAttestationWithRetry()
+            ping()
+        }
+    }
+
+    func bleLink(_ link: BleLink, line: String) {
+        if line.hasPrefix("ATT ") {
+            handleAttestation(line.split(separator: " ").map(String.init))
+            return
+        }
+        if line == "PING" {
+            // Any inbound packet proves the app is alive; keep the force-quit
+            // watchdog notification pushed a full interval ahead.
+            WatchdogNotification.shared.refresh()
+            _ = ble.sendLine("PONG")
+            return
+        }
+        delegate?.relayLink(self, line: line)
+    }
+}
+
+// MARK: - BLE carrier
+
+final class BleLink: NSObject {
+    static let serviceUUID = CBUUID(string: "FB1E0010-54AA-431B-9D41-0229931C5475")
+    static let rxUUID      = CBUUID(string: "FB1E0011-54AA-431B-9D41-0229931C5475")
+    static let txUUID      = CBUUID(string: "FB1E0012-54AA-431B-9D41-0229931C5475")
+
+    /// The vendor Bluetooth stack on the Digit does not publish the 128-bit
+    /// service UUID in the advertising packet (only the local name), so iOS
+    /// cannot filter by service. Discover by name once, then persist the
+    /// peripheral identifier and reconnect with retrievePeripherals, which
+    /// works in the background without scanning.
+    static let deviceName = "Digit4G-Relay"
+
+    private static let restoreKey = "com.labnexus.phonerelay.ble"
+    private static let knownPeripheralKey = "com.labnexus.phonerelay.peripheral"
+    private static let chunk = 18
+    /// 2-byte chunk tag (0xFF 'P'): the Digit daemon demultiplexes RX chunks
+    /// from PhoneRelay and DigitMessages so concurrent apps cannot corrupt
+    /// each other's line assembly.
+    private static let chunkTag: [UInt8] = [0xFF, 0x50]
+
+    weak var delegate: BleLinkDelegate?
+
+    private var central: CBCentralManager?
+    private var peripheral: CBPeripheral?
+    private var rxChar: CBCharacteristic?
+    private var txChar: CBCharacteristic?
+
+    private var txQueue: [Data] = []
+    private var writing = false
+    private var lastWriteAt = Date.distantPast
+    private var rxBuffer = Data()
+    private var heartbeat: Timer?
+    private var postCallYieldUntil: Date?
+    private var postCallYieldTimer: Timer?
+    private var postCallYieldTask: UIBackgroundTaskIdentifier = .invalid
+    private var notifyRetries = 0
+    private var notifyRetryTimer: Timer?
+    private var connectTimeoutTimer: Timer?
+    private var connectWatchdogTimer: Timer?
+    private var connectStuckCount = 0
+    private var fastAttachTimer: Timer?
+    private var forceResubscribe = false
+    /// True only after iOS confirmed this connection's encrypted CCCD write
+    /// (or a notification arrived on it). CoreBluetooth can report
+    /// `tx.isNotifying == true` after a failed CCCD write / state restoration,
+    /// even though the Digit still has g_ble_notify=0 and ignores RX.
+    private var subscriptionConfirmed = false
+    private var verifySubscriptionTimer: Timer?
+    private var resubscribeRetries = 0
+    private var lastConnectionResetAt = Date.distantPast
+    private var lastRxAt = Date.distantPast
+    /// Bumped for every new connection attempt / connection state change. All
+    /// deferred reconnect/timeout work captures the generation it was scheduled
+    /// under and becomes a no-op once a newer attempt exists. Without this,
+    /// overlapping 4 s timers from earlier attempts cancelled fresh connections
+    /// and the app could never recover after one link timeout.
+    private var attemptGen = 0
+    private var connectTimeouts = 0
+    private var connectFailures = 0
+
+    @discardableResult
+    private func nextGen() -> Int {
+        attemptGen += 1
+        return attemptGen
+    }
+
+    /// A line may only be sent on an encrypted link: the CCCD write is protected,
+    /// so `isNotifying` means iOS has paired (bonded) with the Digit.
+    var isUp: Bool {
+        peripheral?.state == .connected && rxChar != nil && (txChar?.isNotifying ?? false)
+    }
+
+    // MARK: lifecycle
+
+    /// Called from a silent APNs wake: reconnect immediately instead of waiting
+    /// for the 20 s heartbeat timer (which iOS may have suspended in background).
+    func wake() {
+        appActivated()
+    }
+
+    /// Called when the app returns to the foreground. iOS suspends unfiltered
+    /// scans in the background but can leave `isScanning` reporting true; stop
+    /// that stale scan and restart recovery so the Digit is found immediately.
+    func appActivated() {
+        guard central != nil else { start(); return }
+        guard central?.state == .poweredOn else { return }
+        // A restored peripheral can claim isNotifying=true although the CCCD
+        // write never succeeded (or pairing failed while backgrounded). The
+        // encrypted disable write is rejected without a pairing prompt, so a
+        // fresh physical connection is the only way to get a real subscribe.
+        if !subscriptionConfirmed, let p = peripheral, p.state == .connected,
+           txChar?.isNotifying == true || notifyRetries >= 3 {
+            resetConnectionForPairing(reason: "foreground")
+            return
+        }
+        if isUp {
+            // Foreground return after a long suspension: the Digit's idle
+            // watchdog may have cleared its attested flag while the physical
+            // link stayed up. Re-attest immediately instead of waiting up to
+            // 20 s for the heartbeat timer.
+            if Date().timeIntervalSince(lastRxAt) > 15 { recoverStaleLink() }
+            return
+        }
+        nextGen()
+        connectTimeoutTimer?.invalidate(); connectTimeoutTimer = nil
+        stopFastAttach()
+        central?.stopScan()
+        if let p = peripheral, p.state != .connected {
+            peripheral = nil
+            rxChar = nil
+            txChar = nil
+            central?.cancelPeripheralConnection(p)
+        }
+        reconnect()
+    }
+
+    private func recoverStaleLink() {
+        prbleLog("link.stale -> reattest")
+        lastRxAt = Date()
+        guard let p = peripheral, p.state == .connected, let tx = txChar else {
+            reconnect()
+            return
+        }
+        if !subscriptionConfirmed {
+            // A restored/phantom subscription: the daemon never got a valid
+            // CCCD write, so reattestation cannot work. Drop the physical link
+            // once and let the fresh connection perform a real CCCD write.
+            resetConnectionForPairing(reason: "stale unconfirmed")
+            return
+        }
+        // Re-attest over the existing subscription instead of CCCD 0 -> 1
+        // (the disable write fails while the other Digit app shares the link).
+        forceResubscribe = false
+        delegate?.bleLink(self, ready: false)
+        delegate?.bleLink(self, ready: true)
+    }
+
+    private func forceResubscribeNow() {
+        guard let p = peripheral, p.state == .connected, let tx = txChar else { return }
+        verifySubscriptionTimer?.invalidate(); verifySubscriptionTimer = nil
+        forceResubscribe = true
+        if tx.isNotifying {
+            prbleLog("cccd.resubscribe")
+            p.setNotifyValue(false, for: tx)
+        } else {
+            p.setNotifyValue(true, for: tx)
+        }
+    }
+
+    /// Drop a stuck physical link once (rate-limited, foreground only) so the
+    /// fresh connection gets a clean CoreBluetooth notification state and can
+    /// write the encrypted CCCD / trigger the pairing prompt. This is NOT the
+    /// old 4 s connect-attempt cancel loop; it only runs when a connected link
+    /// has no confirmed subscription/attestation, or after a pairing attempt
+    /// timed out (~32 s).
+    private func resetConnectionForPairing(reason: String) {
+        guard UIApplication.shared.applicationState == .active else { return }
+        guard let p = peripheral, p.state == .connected || p.state == .connecting else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastConnectionResetAt) > 20 else { return }
+        lastConnectionResetAt = now
+        prbleLog("link.reset (\(reason))")
+        verifySubscriptionTimer?.invalidate(); verifySubscriptionTimer = nil
+        notifyRetryTimer?.invalidate(); notifyRetryTimer = nil
+        subscriptionConfirmed = false
+        forceResubscribe = false
+        central?.cancelPeripheralConnection(p)
+    }
+
+    /// CoreBluetooth can restore a "connected" peripheral whose notification
+    /// flag is cached true from an earlier (possibly failed/unpaired) CCCD
+    /// write. If the Digit does not answer our HELLO/attestation, the daemon
+    /// never got the encrypted CCCD write (g_ble_notify=0 ignores RX). Give
+    /// the live shared link a moment to answer, then reset the connection.
+    private func scheduleVerifySubscription(gen: Int) {
+        verifySubscriptionTimer?.invalidate()
+        verifySubscriptionTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: false) { [weak self] _ in
+            guard let self, gen == self.attemptGen, !self.subscriptionConfirmed,
+                  let p = self.peripheral, p.state == .connected, self.txChar != nil else { return }
+            self.verifySubscriptionTimer = nil
+            if Date().timeIntervalSince(self.lastRxAt) < 2.5 { return }
+            self.resetConnectionForPairing(reason: "phantom subscription")
+        }
+    }
+
+    func start() {
+        prbleLog("ble.start existing=\(central == nil ? "no" : "yes")")
+        guard central == nil else {
+            if central?.state == .poweredOn, !isUp { appActivated() }
+            return
+        }
+        // Enable Core Bluetooth state restoration so iOS can relaunch the app
+        // for a BLE event after the system terminates it (memory pressure,
+        // crash, reboot). A user force-quit still will not relaunch (Apple
+        // TN3115) — the local watchdog notification covers that case.
+        central = CBCentralManager(
+            delegate: self,
+            queue: .main,
+            options: [CBCentralManagerOptionRestoreIdentifierKey: "com.labnexus.phonerelay.central"]
+        )
+        heartbeat = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if self.isUp {
+                // The Digit sends PING every ~8 s. If nothing arrived for 15 s
+                // the physical link may still be up while the daemon dropped
+                // its logical state (watchdog/restart): force CCCD 0->1 so the
+                // daemon revives the link and we re-attest, instead of waiting
+                // for the 1-minute "not connected" notification.
+                if Date().timeIntervalSince(self.lastRxAt) > 15 {
+                    self.recoverStaleLink()
+                } else {
+                    _ = self.sendLine("PING")
+                }
+                return
+            }
+            // Connected but notifications not enabled yet (pairing not
+            // confirmed): keep trying the CCCD write.
+            if let p = self.peripheral, p.state == .connected, let tx = self.txChar {
+                if !tx.isNotifying { p.setNotifyValue(true, for: tx) }
+                return
+            }
+            // Recover: saved identifier, an already-connected peripheral (the
+            // shared link held by the other app, so the Digit is not
+            // advertising), then a scan.
+            self.reconnect()
+        }
+    }
+
+    func stop() {
+        nextGen()
+        postCallYieldTimer?.invalidate(); postCallYieldTimer = nil
+        postCallYieldUntil = nil
+        endPostCallYieldTask()
+        heartbeat?.invalidate(); heartbeat = nil
+        notifyRetryTimer?.invalidate(); notifyRetryTimer = nil
+        connectTimeoutTimer?.invalidate(); connectTimeoutTimer = nil
+        connectWatchdogTimer?.invalidate(); connectWatchdogTimer = nil
+        fastAttachTimer?.invalidate(); fastAttachTimer = nil
+        verifySubscriptionTimer?.invalidate(); verifySubscriptionTimer = nil
+        subscriptionConfirmed = false
+        if let p = peripheral { central?.cancelPeripheralConnection(p) }
+        peripheral = nil; rxChar = nil; txChar = nil
+        txQueue.removeAll(); writing = false; rxBuffer.removeAll()
+        central?.stopScan()
+    }
+
+    /// Reconnect directly to the last-known peripheral identifier. Unlike a
+    /// scan, this is allowed while the app is in the background (iOS forbids
+    /// scanning without a service filter there), so the relay recovers after a
+    /// link drop overnight without the user opening the app.
+    /// Saved identifier → already-connected peripheral (another app on this
+    /// iPhone holds the shared link, so the Digit is not advertising) → scan.
+    /// Release the link for up to 3 s after a call so the suspended SMS
+    /// companion can wake from the Digit's advertisement and reconnect. A
+    /// CoreBluetooth background scan cannot see advertisements from a
+    /// peripheral while this app keeps the physical connection open.
+    func yieldForCompanionWake() {
+        guard let central, central.state == .poweredOn else { return }
+        let now = Date()
+        if let until = postCallYieldUntil, until > now { return }
+        guard let p = peripheral, p.state == .connected || p.state == .connecting else {
+            prbleLog("postcall.yield.skip no-link")
+            return
+        }
+        postCallYieldUntil = now.addingTimeInterval(3.0)
+        if postCallYieldTask == .invalid {
+            postCallYieldTask = UIApplication.shared.beginBackgroundTask(withName: "postCallYield") { [weak self] in
+                self?.endPostCallYieldTask()
+            }
+        }
+        prbleLog("postcall.yield 3s id=\(p.identifier.uuidString)")
+        central.stopScan()
+        central.cancelPeripheralConnection(p)
+        startPostCallYieldTimer()
+    }
+
+    private func endPostCallYieldTask() {
+        if postCallYieldTask != .invalid {
+            UIApplication.shared.endBackgroundTask(postCallYieldTask)
+            postCallYieldTask = .invalid
+        }
+    }
+
+    private func startPostCallYieldTimer() {
+        postCallYieldTimer?.invalidate()
+        postCallYieldTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            guard let until = self.postCallYieldUntil else {
+                timer.invalidate(); self.postCallYieldTimer = nil; return
+            }
+            if Date() >= until {
+                timer.invalidate(); self.postCallYieldTimer = nil; self.postCallYieldUntil = nil
+                self.endPostCallYieldTask()
+                prbleLog("postcall.yield timeout -> reconnect")
+                self.reconnect()
+                return
+            }
+            // Wait for our cancelled handle to clear, then attach as soon as
+            // DigitMessages has re-established the shared physical link.
+            if self.peripheral == nil, self.attachToConnected() {
+                prbleLog("postcall.yield attached to companion link")
+                self.postCallYieldUntil = nil
+                timer.invalidate(); self.postCallYieldTimer = nil
+                self.endPostCallYieldTask()
+            }
+        }
+    }
+
+    private func reconnect() {
+        guard let central, central.state == .poweredOn else {
+            let st = central?.state.rawValue ?? CBManagerState.unknown.rawValue
+            prbleLog("reconnect.skip central=\(central == nil ? "nil" : "yes") state=\(st)")
+            return
+        }
+        if let until = postCallYieldUntil {
+            if Date() < until {
+                prbleLog("reconnect.deferred postcall yield")
+                return
+            }
+            postCallYieldUntil = nil
+        }
+        if let p = peripheral, p.state == .connected {
+            if rxChar == nil || txChar == nil { p.discoverServices([BleLink.serviceUUID]) }
+            return
+        }
+        // A system-level connection may exist even when our CBPeripheral handle
+        // is stuck in .connecting (or missing after an app relaunch). Attach to
+        // the live GAP connection before cancelling/re-scanning.
+        if attachToConnected() { return }
+        if let p = peripheral {
+            switch p.state {
+            case .connecting:
+                return
+            default:
+                // Stale disconnected handle: drop it so known/scan recovery can run.
+                peripheral = nil
+                rxChar = nil
+                txChar = nil
+            }
+        }
+        // In the foreground, scan and connect to the freshly discovered
+        // peripheral. Do not reconnect by the saved identifier: that object can
+        // be stale after a Digit reboot/address rotation and a pending connect
+        // to it would sit forever. Background keeps using the saved identifier
+        // because iOS forbids unfiltered scans there.
+        if UIApplication.shared.applicationState == .active {
+            beginScan()
+            return
+        }
+        if connectKnown() { return }
+        if attachToConnected() { return }
+        beginScan()
+    }
+
+    @discardableResult
+    private func connectKnown() -> Bool {
+        guard let central, central.state == .poweredOn, peripheral == nil else { return false }
+        guard let idStr = UserDefaults.standard.string(forKey: BleLink.knownPeripheralKey),
+              let id = UUID(uuidString: idStr) else { return false }
+        guard let p = central.retrievePeripherals(withIdentifiers: [id]).first else { return false }
+        prbleLog("connect.known id=\(id.uuidString) state=\(p.state.rawValue)")
+        if p.state == .connected {
+            peripheral = p
+            p.delegate = self
+            p.discoverServices([BleLink.serviceUUID])
+        } else {
+            connect(p)
+        }
+        return true
+    }
+
+    @discardableResult
+    private func attachToConnected() -> Bool {
+        guard let central, central.state == .poweredOn else { return false }
+        if let p = peripheral, p.state == .connected {
+            if rxChar == nil || txChar == nil { p.discoverServices([BleLink.serviceUUID]) }
+            return true
+        }
+        // Another app on this iPhone may hold the live shared link, or the
+        // system connection may have completed while our handle was .connecting.
+        let connected = central.retrieveConnectedPeripherals(withServices: [BleLink.serviceUUID])
+        guard let p = connected.first(where: { $0.name == BleLink.deviceName }) ?? connected.first else {
+            return false
+        }
+        if let current = peripheral, current === p {
+            // Already tracking this handle: a pending connection is left alone
+            // (re-calling central.connect/arming timeouts here caused a storm).
+            if p.state == .connected && (rxChar == nil || txChar == nil) {
+                p.discoverServices([BleLink.serviceUUID])
+            }
+            return true
+        }
+        prbleLog("attach.connected id=\(p.identifier.uuidString) name=\(p.name ?? "-") state=\(p.state.rawValue)")
+        UserDefaults.standard.set(p.identifier.uuidString, forKey: BleLink.knownPeripheralKey)
+        if p.state == .connected {
+            connectTimeoutTimer?.invalidate(); connectTimeoutTimer = nil
+            stopFastAttach()
+            nextGen()
+            peripheral = p
+            p.delegate = self
+            rxChar = nil; txChar = nil
+            p.discoverServices([BleLink.serviceUUID])
+        } else {
+            connect(p)
+        }
+        return true
+    }
+
+    private func beginScan() {
+        guard let central, central.state == .poweredOn else {
+            let st = central?.state.rawValue ?? CBManagerState.unknown.rawValue
+            prbleLog("scan.skip central=\(central == nil ? "nil" : "yes") state=\(st) periph=\(peripheral == nil ? "nil" : "yes")")
+            return
+        }
+        if let p = peripheral {
+            if p.state == .connected || p.state == .connecting {
+                prbleLog("scan.skip central=yes state=\(central.state.rawValue) periph=yes")
+                return
+            }
+            // Clear a stale disconnected handle instead of blocking forever.
+            peripheral = nil
+            rxChar = nil
+            txChar = nil
+        }
+        guard !central.isScanning else { return }
+        prbleLog("scan.begin")
+        // Unfiltered on purpose: the Digit's advertising packet carries only
+        // the local name (verified with a sniffer: service_uuids is empty), so a
+        // service-filtered scan would never match. This is why a reconnect after
+        // a Digit reboot needs the app in the foreground — see TODOS for the
+        // follow-up to put the service UUID into the advertisement properly.
+        // Allow duplicates so a cached/previous scan result cannot suppress the
+        // Digit's next advertisement after a BLE drop.
+        central.scanForPeripherals(withServices: nil,
+                                   options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+    }
+
+    private func connect(_ p: CBPeripheral) {
+        prbleLog("connect.begin id=\(p.identifier.uuidString)")
+        connectTimeoutTimer?.invalidate(); connectTimeoutTimer = nil
+        stopFastAttach()
+        let gen = nextGen()
+        peripheral = p
+        p.delegate = self
+        rxChar = nil; txChar = nil
+        if p.state != .connected {
+            central?.connect(p, options: nil)
+        }
+        // Do NOT cancel a pending connection on a short 4 s timeout. iOS 27's
+        // LeConnectionDenyList counts repeated outgoing cancels and blocks the
+        // peripheral, which left the app stuck forever. Let CoreBluetooth keep
+        // the attempt pending; only recover after a conservative exponential
+        // backoff if it is STILL .connecting (a pending connect issued while
+        // SCO/call audio was active once stayed stuck until the app reopened).
+        armConnectWatchdog(gen: gen)
+        startFastAttach(gen: gen)
+    }
+
+    private func armConnectWatchdog(gen: Int) {
+        connectWatchdogTimer?.invalidate()
+        let delay = min(10.0 * pow(2.0, Double(min(connectStuckCount, 3))), 60.0)
+        connectWatchdogTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            guard let self, gen == self.attemptGen, !self.isUp,
+                  let p = self.peripheral, p.state == .connecting else { return }
+            self.connectStuckCount += 1
+            prbleLog("connect.stuck -> cancel/retry (\(self.connectStuckCount))")
+            self.connectWatchdogTimer = nil
+            self.stopFastAttach()
+            self.central?.cancelPeripheralConnection(p)
+        }
+    }
+
+    /// The system link often comes up on an existing/shared CBPeripheral while
+    /// our own connect callback is delayed. Poll retrieveConnectedPeripherals
+    /// every 350 ms so we attach as soon as the link is up instead of waiting
+    /// for the 4 s timeout.
+    private func startFastAttach(gen: Int) {
+        fastAttachTimer?.invalidate()
+        var attempts = 0
+        fastAttachTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            guard gen == self.attemptGen else {
+                timer.invalidate(); self.fastAttachTimer = nil; return
+            }
+            if self.isUp || self.attachToConnected() {
+                timer.invalidate()
+                self.fastAttachTimer = nil
+                return
+            }
+            attempts += 1
+            if attempts >= 12 {
+                timer.invalidate()
+                self.fastAttachTimer = nil
+            }
+        }
+    }
+
+    private func stopFastAttach() {
+        fastAttachTimer?.invalidate()
+        fastAttachTimer = nil
+    }
+
+    // MARK: sending
+
+    @discardableResult
+    func sendLine(_ line: String) -> Bool {
+        guard isUp, var data = (line + "\n").data(using: .utf8) else { return false }
+        // A lost didWriteValueFor callback used to leave `writing` stuck true,
+        // silently queueing every later command (DIAL included) forever.
+        if writing && Date().timeIntervalSince(lastWriteAt) > 2.0 {
+            writing = false
+        }
+        // The device reassembles lines; 20-byte writes work at the default MTU.
+        while !data.isEmpty {
+            let n = min(BleLink.chunk, data.count)
+            var frame = Data(BleLink.chunkTag)
+            frame.append(contentsOf: data.prefix(n))
+            txQueue.append(frame)
+            data = data.dropFirst(n)
+        }
+        pump()
+        return true
+    }
+
+    private func pump() {
+        guard !writing, let peripheral, let rxChar, !txQueue.isEmpty else { return }
+        writing = true
+        lastWriteAt = Date()
+        peripheral.writeValue(txQueue.removeFirst(), for: rxChar, type: .withResponse)
+    }
+
+    // MARK: inbound
+
+    private func feed(_ data: Data) {
+        rxBuffer.append(data)
+        while let idx = rxBuffer.firstIndex(of: 0x0A) {          // '\n'
+            let lineData = rxBuffer.prefix(upTo: idx)
+            rxBuffer = rxBuffer.suffix(from: rxBuffer.index(after: idx))
+            guard var text = String(data: lineData, encoding: .utf8) else { continue }
+            if text.hasSuffix("\r") { text.removeLast() }
+            text = text.trimmingCharacters(in: .whitespaces)
+            if !text.isEmpty { delegate?.bleLink(self, line: text) }
+        }
+        if rxBuffer.count > 4096 { rxBuffer.removeAll() }        // runaway guard
+    }
+}
+
+// MARK: - CBCentralManagerDelegate
+
+extension BleLink: CBCentralManagerDelegate {
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        prbleLog("central.state=\(central.state.rawValue)")
+        switch central.state {
+        case .poweredOn:
+            reconnect()
+        case .poweredOff, .unauthorized, .unsupported: delegate?.bleLink(self, ready: false)
+        default: break
+        }
+    }
+
+    func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        let restored = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] ?? []
+        prbleLog("restore.count=\(restored.count)")
+        guard let first = restored.first else {
+            reconnect()
+            return
+        }
+        if first.state == .connected {
+            let gen = nextGen()
+            peripheral = first
+            first.delegate = self
+            rxChar = nil; txChar = nil
+            subscriptionConfirmed = false
+            prbleLog("restore.connected -> discover")
+            first.discoverServices([BleLink.serviceUUID])
+            // The restored object can claim .connected while the GATT session
+            // is actually dead. If discovery does not produce a ready link,
+            // drop it and scan fresh.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+                guard let self, gen == self.attemptGen, !self.isUp else { return }
+                prbleLog("restore.discover.timeout -> rescan")
+                if let p = self.peripheral { self.central?.cancelPeripheralConnection(p) }
+                self.peripheral = nil
+                self.rxChar = nil
+                self.txChar = nil
+                self.nextGen()
+                self.reconnect()
+            }
+            return
+        }
+        prbleLog("restore.connect state=\(first.state.rawValue)")
+        connect(first)
+    }
+
+    func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
+                        advertisementData: [String: Any], rssi RSSI: NSNumber) {
+        if let until = postCallYieldUntil, Date() < until {
+            prbleLog("discover.ignored postcall yield")
+            central.stopScan()
+            return
+        }
+        let advertised = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name
+        let known = UserDefaults.standard.string(forKey: BleLink.knownPeripheralKey)
+        let matchesName = advertised == BleLink.deviceName
+        let matchesId = known != nil && peripheral.identifier.uuidString == known
+        guard matchesName || matchesId else { return }
+        prbleLog("discover.target id=\(peripheral.identifier.uuidString) name=\(advertised ?? "-") rssi=\(RSSI)")
+        central.stopScan()
+        UserDefaults.standard.set(peripheral.identifier.uuidString,
+                                  forKey: BleLink.knownPeripheralKey)
+        connect(peripheral)
+    }
+
+    func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        guard self.peripheral === peripheral else {
+            prbleLog("connect.ignored stale id=\(peripheral.identifier.uuidString)")
+            return
+        }
+        prbleLog("connected id=\(peripheral.identifier.uuidString)")
+        connectTimeouts = 0
+        connectFailures = 0
+        connectStuckCount = 0
+        nextGen()
+        connectTimeoutTimer?.invalidate()
+        connectTimeoutTimer = nil
+        connectWatchdogTimer?.invalidate(); connectWatchdogTimer = nil
+        stopFastAttach()
+        verifySubscriptionTimer?.invalidate(); verifySubscriptionTimer = nil
+        subscriptionConfirmed = false
+        resubscribeRetries = 0
+        lastRxAt = Date()
+        writing = false
+        notifyRetries = 0
+        txQueue.removeAll()
+        peripheral.discoverServices([BleLink.serviceUUID])
+    }
+
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        // A cancelled attempt that we already replaced fires its disconnect
+        // callback late; never let it tear down or re-loop the current attempt.
+        guard self.peripheral === peripheral else {
+            prbleLog("disconnect.ignored stale id=\(peripheral.identifier.uuidString)")
+            return
+        }
+        prbleLog("disconnected error=\(error?.localizedDescription ?? "none")")
+        connectTimeoutTimer?.invalidate()
+        connectTimeoutTimer = nil
+        connectWatchdogTimer?.invalidate(); connectWatchdogTimer = nil
+        stopFastAttach()
+        notifyRetryTimer?.invalidate()
+        notifyRetryTimer = nil
+        verifySubscriptionTimer?.invalidate(); verifySubscriptionTimer = nil
+        subscriptionConfirmed = false
+        resubscribeRetries = 0
+        forceResubscribe = false
+        rxChar = nil; txChar = nil
+        writing = false
+        txQueue.removeAll()
+        rxBuffer.removeAll()
+        self.peripheral = nil
+        delegate?.bleLink(self, ready: false)
+        let gen = nextGen()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self, gen == self.attemptGen, !self.isUp else { return }
+            self.reconnect()
+        }
+        // If the direct reconnect does not take (address rotated), rescan.
+        // In the background keep the pending connect alive instead: iOS cannot
+        // return unfiltered scan results while suspended, but a pending
+        // connect to the saved identifier works.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+            guard let self, gen == self.attemptGen, !self.isUp, let central = self.central,
+                  central.state == .poweredOn,
+                  UIApplication.shared.applicationState == .active else { return }
+            if let p = self.peripheral {
+                if p.state == .connected || p.state == .connecting { return }
+                central.cancelPeripheralConnection(p)
+            }
+            prbleLog("reconnect.timeout -> rescan")
+            self.nextGen()
+            self.peripheral = nil
+            self.rxChar = nil
+            self.txChar = nil
+            // The saved LE identifier can be stale after a Digit reboot (its
+            // BLE address changed). Drop it so the reconnect re-learns the device.
+            UserDefaults.standard.removeObject(forKey: BleLink.knownPeripheralKey)
+            central.stopScan()
+            self.reconnect()
+        }
+    }
+
+    func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        guard self.peripheral === peripheral || self.peripheral == nil else {
+            prbleLog("connect.failed.ignored stale id=\(peripheral.identifier.uuidString)")
+            return
+        }
+        prbleLog("connect.failed error=\(error?.localizedDescription ?? "none")")
+        connectTimeoutTimer?.invalidate()
+        connectTimeoutTimer = nil
+        connectWatchdogTimer?.invalidate(); connectWatchdogTimer = nil
+        stopFastAttach()
+        verifySubscriptionTimer?.invalidate(); verifySubscriptionTimer = nil
+        subscriptionConfirmed = false
+        forceResubscribe = false
+        self.peripheral = nil
+        rxChar = nil; txChar = nil
+        // Keep the saved identifier: CoreBluetooth resolves it even after the
+        // LE address rotates, and it is the only reliable background reconnect
+        // path. Try it again, or attach to the shared connection / scan.
+        UserDefaults.standard.set(peripheral.identifier.uuidString,
+                                  forKey: BleLink.knownPeripheralKey)
+        connectFailures += 1
+        let delay = min(pow(2.0, Double(max(0, connectFailures - 1))), 15.0)
+        prbleLog("connect.retry in \(Int(delay))s (failure \(connectFailures))")
+        let gen = nextGen()
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, gen == self.attemptGen, !self.isUp else { return }
+            self.reconnect()
+        }
+    }
+}
+
+// MARK: - CBPeripheralDelegate
+
+extension BleLink: CBPeripheralDelegate {
+    func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        prbleLog("services error=\(error?.localizedDescription ?? "none") list=\((peripheral.services ?? []).map { $0.uuid.uuidString }.joined(separator: ","))")
+        guard error == nil else { return }
+        for service in peripheral.services ?? [] where service.uuid == BleLink.serviceUUID {
+            peripheral.discoverCharacteristics([BleLink.rxUUID, BleLink.txUUID], for: service)
+        }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        prbleLog("chars error=\(error?.localizedDescription ?? "none") list=\((service.characteristics ?? []).map { $0.uuid.uuidString }.joined(separator: ","))")
+        guard error == nil else { return }
+        for characteristic in service.characteristics ?? [] {
+            if characteristic.uuid == BleLink.rxUUID { rxChar = characteristic }
+            if characteristic.uuid == BleLink.txUUID {
+                txChar = characteristic
+            }
+        }
+        guard let tx = txChar else { return }
+        lastRxAt = Date()
+        if tx.isNotifying {
+            // Already subscribed (e.g. CoreBluetooth state restoration, or the
+            // other Digit app holds the shared subscription). Do NOT force
+            // CCCD 0 -> 1: when two apps share the peripheral iOS rejects the
+            // disable write with "Unknown error." and the link never becomes
+            // ready. The Digit keeps its subscription flag while the physical
+            // connection lives, so treat the existing subscription as ready
+            // and re-attest over it. If the daemon does not answer soon, the
+            // flag was only cached from a failed write -> force a real CCCD.
+            forceResubscribe = false
+            notifyRetries = 0
+            notifyRetryTimer?.invalidate()
+            notifyRetryTimer = nil
+            delegate?.bleLink(self, ready: rxChar != nil)
+            if !subscriptionConfirmed { scheduleVerifySubscription(gen: attemptGen) }
+        } else {
+            // The CCCD write is encrypted, so the link is only usable after iOS
+            // has bonded. didUpdateNotificationStateFor reports success/error.
+            forceResubscribe = false
+            resubscribeRetries = 0
+            peripheral.setNotifyValue(true, for: tx)
+        }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        if let error {
+            // The protected CCCD makes iOS show its pairing prompt. The first
+            // write fails, and the user may take a while to confirm, so keep
+            // retrying for as long as the link stays connected.
+            if characteristic.uuid == BleLink.txUUID {
+                if forceResubscribe {
+                    resubscribeRetries += 1
+                    if resubscribeRetries <= 5 || resubscribeRetries % 15 == 0 {
+                        prbleLog("cccd.resubscribe.error=\(error.localizedDescription) retry=\(resubscribeRetries)")
+                    }
+                    let delay = min(pow(2.0, Double(max(0, resubscribeRetries - 1))), 10.0)
+                    notifyRetryTimer?.invalidate()
+                    let gen = attemptGen
+                    notifyRetryTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+                        guard let self, gen == self.attemptGen, self.forceResubscribe else { return }
+                        self.forceResubscribeNow()
+                    }
+                    return
+                }
+                notifyRetries += 1
+                if notifyRetries <= 5 || notifyRetries % 15 == 0 {
+                    prbleLog("notify.error=\(error.localizedDescription) retry=\(notifyRetries)")
+                }
+                // The pairing prompt lasts ~30 s. If the user did not confirm
+                // (or it was attempted while backgrounded), a fresh connection
+                // is needed to trigger the prompt again.
+                if notifyRetries >= 16, UIApplication.shared.applicationState == .active {
+                    resetConnectionForPairing(reason: "pairing retry")
+                    return
+                }
+                scheduleNotifyRetry()
+            }
+            return
+        }
+        guard characteristic.uuid == BleLink.txUUID else { return }
+        if !characteristic.isNotifying && forceResubscribe {
+            forceResubscribe = false
+            subscriptionConfirmed = false
+            delegate?.bleLink(self, ready: false)
+            if let tx = txChar { self.peripheral?.setNotifyValue(true, for: tx) }
+            return
+        }
+        if characteristic.isNotifying {
+            forceResubscribe = false
+            subscriptionConfirmed = true
+            resubscribeRetries = 0
+            notifyRetries = 0
+            lastRxAt = Date()
+            verifySubscriptionTimer?.invalidate(); verifySubscriptionTimer = nil
+            notifyRetryTimer?.invalidate()
+            notifyRetryTimer = nil
+            delegate?.bleLink(self, ready: rxChar != nil)
+        }
+    }
+
+    private func scheduleNotifyRetry() {
+        notifyRetryTimer?.invalidate()
+        let gen = attemptGen
+        notifyRetryTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: false) { [weak self] _ in
+            guard let self, gen == self.attemptGen, let tx = self.txChar,
+                  self.peripheral?.state == .connected, !self.forceResubscribe,
+                  !tx.isNotifying else { return }
+            self.peripheral?.setNotifyValue(true, for: tx)
+        }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        writing = false
+        pump()
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard characteristic.uuid == BleLink.txUUID, let data = characteristic.value, !data.isEmpty else { return }
+        lastRxAt = Date()
+        if !forceResubscribe {
+            subscriptionConfirmed = true
+            resubscribeRetries = 0
+            verifySubscriptionTimer?.invalidate(); verifySubscriptionTimer = nil
+        }
+        feed(data)
+    }
+}
