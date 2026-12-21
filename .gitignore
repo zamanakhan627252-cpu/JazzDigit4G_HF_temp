@@ -1,0 +1,10 @@
+# Public build sandbox: only the iOS app sources and the unsigned build
+# workflow are tracked. Everything else from the main repo is excluded.
+*
+!app/
+!app/iosApp/
+!app/iosApp/**
+!.github/
+!.github/workflows/
+!.github/workflows/ios-build.yml
+!.gitignore

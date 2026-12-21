@@ -1,0 +1,108 @@
+name: Build iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: Build configuration
+        required: true
+        default: Debug
+        type: choice
+        options:
+          - Debug
+          - Release
+  push:
+    branches:
+      - main
+    paths:
+      - "app/iosApp/**"
+      - ".github/workflows/ios-build.yml"
+
+permissions:
+  contents: read
+
+# No concurrency lock: parallel attempts are intentional so one runner
+# capacity hiccup does not lose the whole build.
+
+jobs:
+  build:
+    name: Build ${{ matrix.app }} IPA
+    runs-on: macos-26
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The dialer app.
+          - scheme: PhoneRelay
+            app: PhoneRelay
+          # The separate SMS companion.
+          - scheme: DigitMessages
+            app: DigitMessages
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select newest installed Xcode
+        run: |
+          set -euo pipefail
+          XCODE_APP="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1)"
+          if [ -n "${XCODE_APP:-}" ]; then
+            sudo xcode-select -s "$XCODE_APP"
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate Xcode project
+        working-directory: app/iosApp
+        run: xcodegen generate
+
+      - name: Build unsigned archive
+        working-directory: app/iosApp
+        env:
+          CONFIGURATION: ${{ github.event.inputs.configuration || 'Debug' }}
+          SCHEME: ${{ matrix.scheme }}
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project PhoneRelay.xcodeproj \
+            -scheme "$SCHEME" \
+            -configuration "$CONFIGURATION" \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/$SCHEME.xcarchive" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            archive
+
+      - name: Package unsigned IPA
+        env:
+          APP_NAME: ${{ matrix.app }}
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/$APP_NAME.xcarchive/Products/Applications/$APP_NAME.app"
+          test -d "$APP"
+          rm -rf "$RUNNER_TEMP/Payload"
+          mkdir -p "$RUNNER_TEMP/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/Payload/"
+          cd "$RUNNER_TEMP"
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent Payload "$APP_NAME-unsigned.ipa"
+          ls -lh "$APP_NAME-unsigned.ipa"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.app }}-unsigned-ipa
+          path: ${{ runner.temp }}/${{ matrix.app }}-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
