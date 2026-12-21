@@ -155,12 +155,13 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
     /// Tell the link layer whether a relay call is active. While a call is
     /// active the BLE/Link layer fails over to Classic GATT (over the existing
     /// HFP ACL) instead of reconnecting the coexistence-sensitive LE link.
-    /// Pending HANGUP also keeps call mode on until the Digit confirms ENDED
-    /// or the retry window expires, so we do not drop the transport mid-hangup.
+    /// A queued HANGUP must NOT pin the link in call/Classic mode: when the
+    /// user ends a call while the LE link is down, we have to fall back to LE
+    /// quickly so the pending HANGUP can actually be delivered.
     func setCallActive(_ active: Bool) {
         callActive = active
         prbleLog("manager.callActive=\(active)")
-        ble.setCallActive(active || hangupUntilEnded)
+        ble.setCallActive(active)
     }
 
     /// Clear any stale queued command before placing a new outgoing call.
@@ -177,7 +178,7 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
     }
 
     private func updateLinkCallMode() {
-        ble.setCallActive(callActive || hangupUntilEnded)
+        ble.setCallActive(callActive)
     }
 
     @discardableResult
@@ -197,11 +198,17 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
         // reports ENDED or the retry window expires; the daemon also retries
         // the Gaia command property, so a single lost frame cannot orphan a call.
         hangupUntilEnded = true
-        hangupDeadline = Date().addingTimeInterval(12)
+        hangupDeadline = Date().addingTimeInterval(120)
         let sent = ble.sendLine("HANGUP")
         prbleLog(sent ? "hangup sent" : "hangup queued (link down)")
+        if !sent {
+            // The call is ending; do not sit in a dead Classic-failover
+            // connect attempt. Reconnect LE immediately so the queued HANGUP
+            // is flushed as soon as the link is ready.
+            ble.fallbackToLEForPendingCommand()
+        }
+        ble.setCallActive(false)
         startHangupRetryTimer()
-        updateLinkCallMode()
         return true
     }
     @discardableResult
@@ -239,6 +246,13 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
                 return
             }
             if Date() >= self.hangupDeadline {
+                // Do not drop a HANGUP while the link was never available to
+                // receive it; extend the window until we get a transport.
+                if !self.isReady {
+                    self.hangupDeadline = Date().addingTimeInterval(120)
+                    prbleLog("hangup still pending (link down) -> keep retrying")
+                    return
+                }
                 prbleLog("hangup retry timeout")
                 self.hangupUntilEnded = false
                 self.stopHangupRetry()
@@ -249,6 +263,9 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
                 prbleLog("hangup retry sent")
             } else {
                 prbleLog("hangup retry queued (link down)")
+                if self.ble.isCallFailoverPending {
+                    self.ble.fallbackToLEForPendingCommand()
+                }
             }
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -485,6 +502,46 @@ final class BleLink: NSObject {
         }
     }
 
+    /// True when a call-time Classic failover attempt is in progress and the
+    /// link is not up yet. Used to fall back to LE for a pending HANGUP.
+    var isCallFailoverPending: Bool {
+        return callActive && preferClassic && !isUp
+    }
+
+    /// Abandon a pending Classic failover so a queued HANGUP can go over LE.
+    /// Safe to call when the call is ending; it does not affect an active call.
+    func fallbackToLEForPendingCommand() {
+        guard !isUp, preferClassic || callActive else { return }
+        prbleLog("fallback.le for pending command")
+        callActive = false
+        preferClassic = false
+        classicRetryTimer?.invalidate()
+        classicRetryTimer = nil
+        returnToLETimer?.invalidate()
+        returnToLETimer = nil
+        connectTimeoutTimer?.invalidate()
+        connectTimeoutTimer = nil
+        notifyRetryTimer?.invalidate()
+        notifyRetryTimer = nil
+        stopFastAttach()
+        central?.stopScan()
+        nextGen()
+        if let p = peripheral {
+            peripheral = nil
+            rxChar = nil
+            txChar = nil
+            writing = false
+            txQueue.removeAll()
+            rxBuffer.removeAll()
+            central?.cancelPeripheralConnection(p)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.reconnect()
+            }
+        } else {
+            reconnect()
+        }
+    }
+
     private func startClassicFailover(_ reason: String) {
         guard callActive else { return }
         let wasUp = isUp
@@ -544,7 +601,13 @@ final class BleLink: NSObject {
                     self.txChar = nil
                 }
             }
-            if self.connectKnown() { return }
+            if self.connectKnown() {
+                // Keep polling/retrying. connectKnown may leave the CBPeripheral
+                // in .connecting indefinitely (iOS tries LE first before CATT);
+                // without a new timer the failover would never retry.
+                self.scheduleClassicRetry(after: 1.0)
+                return
+            }
             prbleLog("classic.failover.noKnown -> retry")
             self.scheduleClassicRetry(after: 1.0)
         }
