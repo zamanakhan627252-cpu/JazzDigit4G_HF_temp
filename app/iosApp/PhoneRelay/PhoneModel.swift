@@ -1310,7 +1310,6 @@ final class PhoneModel: ObservableObject {
 
     private func placeBleCall(_ number: String) {
         hangupGeneration &+= 1
-        RelayLinkManager.shared.cancelPendingHangup()
         self.number = number
         callState = .outgoing(number)
         recents.insert(
@@ -1346,6 +1345,10 @@ final class PhoneModel: ObservableObject {
             resetCall()
             return
         }
+        // Only a DIAL that actually went out supersedes a still-retrying
+        // HANGUP from the previous call. If the link was down and DIAL failed,
+        // the queued HANGUP must stay so the old call still ends on reconnect.
+        RelayLinkManager.shared.cancelPendingHangup()
         scheduleBleDialAckCheck(generation: hangupGeneration)
         appendLog("audio starts after DIAL to open SCO")
         configureBleAudio()
