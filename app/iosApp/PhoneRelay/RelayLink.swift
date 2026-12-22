@@ -464,6 +464,7 @@ final class BleLink: NSObject {
     // MARK: call-aware Classic GATT (CATT) failover
 
     func setCallActive(_ active: Bool) {
+        let wasActive = callActive
         callActive = active
         prbleLog("link.callActive=\(active) preferClassic=\(preferClassic) isUp=\(isUp)")
         if active {
@@ -476,20 +477,28 @@ final class BleLink: NSObject {
             } else if !isUp {
                 startClassicFailover("callActive.notUp")
             }
-        } else if preferClassic {
+        } else if preferClassic && wasActive {
             if isUp {
                 // Give the queued HANGUP time to drain before returning to LE.
                 scheduleReturnToLE(reason: "callEnded", delay: 3.0)
-            } else if classicAttemptTimer != nil || peripheral != nil ||
-                        classicAttemptStartedAt != nil {
-                // Keep trying Classic GATT for the queued HANGUP; fall back to
-                // LE only if the retry window expires.
-                prbleLog("classic.keep.pending after callEnded")
-                if peripheral != nil {
-                    armClassicWatchdog(gen: attemptGen, after: 10.0)
-                }
             } else {
-                fallbackToLE(reason: "callEnded")
+                // Call ended while the Classic attempt was still sitting in
+                // LE. Cancelling and re-issuing it opens Classic GATT at once
+                // so a queued HANGUP is delivered without waiting out LE.
+                prbleLog("classic.reissue after callEnded")
+                classicAttemptTimer?.invalidate()
+                classicAttemptTimer = nil
+                classicWatchdogTimer?.invalidate()
+                classicWatchdogTimer = nil
+                classicAttemptStartedAt = nil
+                classicAttempts = 0
+                if let p = peripheral {
+                    peripheral = nil
+                    rxChar = nil
+                    txChar = nil
+                    central?.cancelPeripheralConnection(p)
+                }
+                scheduleClassicAttempt(after: 0.35)
             }
         }
     }
@@ -544,7 +553,7 @@ final class BleLink: NSObject {
     }
 
     private func nextClassicTimeout() -> TimeInterval {
-        if !callActive { return 10.0 }
+        if !callActive { return 5.0 }
         switch classicAttempts {
         case 0: return 5.0
         case 1: return 10.0
