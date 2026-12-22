@@ -1021,22 +1021,10 @@ final class PhoneModel: ObservableObject {
     /// to the first (built-in mic) port.
     private func bleInputMap(hardwareChannels: Int) -> [Int32]? {
         let session = AVAudioSession.sharedInstance()
-        // Preferred: the route's own channel numbers (global hardware indices).
-        // After a forget/re-pair iOS can expose the built-in mic and HFP in a
-        // different order; offsets from the port list would then put the iPhone
-        // mic on the HFP uplink and the far end on the earpiece (mic loopback).
-        var rawNums: [Int] = []
-        for p in session.currentRoute.inputs { rawNums.append(contentsOf: (p.channels ?? []).map { $0.channelNumber }) }
-        let base = rawNums.contains(0) ? 0 : (rawNums.min() == 1 ? 1 : 0)
-        var chMic: Int32?
-        var chHfp: Int32?
-        for p in session.currentRoute.inputs {
-            let nums = (p.channels ?? []).map { $0.channelNumber - base }.filter { $0 >= 0 && $0 < hardwareChannels }
-            if p.portType == .builtInMic, chMic == nil, let n = nums.first { chMic = Int32(n) }
-            if p.portType == .bluetoothHFP, chHfp == nil, let n = nums.first { chHfp = Int32(n) }
-        }
-        if let mic = chMic, let hfp = chHfp, mic != hfp { return [mic, hfp] }
-        // Fallback: offsets in the order currentRoute lists the ports.
+        // Channel numbers reported by AVAudioSession are per-port (1..N), not
+        // global indices (observed: MicrophoneBuiltIn[1], BluetoothHFP[1] and
+        // BluetoothHFP[1,2], Speaker[1,2]), so they cannot order the global
+        // channels. Use the route port order.
         var ports: [(type: AVAudioSession.Port, channels: Int)] = []
         for p in session.currentRoute.inputs {
             ports.append((p.portType, p.channels?.count ?? 1))
@@ -1064,34 +1052,17 @@ final class PhoneModel: ObservableObject {
     /// player stream.
     private func bleCrossbarMap(_ channels: Int) -> [Int32] {
         var map = [Int32](repeating: -1, count: channels)
-        let session = AVAudioSession.sharedInstance()
-        // Use the route's own channel numbers so a forget/re-pair that swaps
-        // the dualRoute pair order cannot route the iPhone mic to the earpiece.
-        var rawNums: [Int] = []
-        for p in session.currentRoute.outputs { rawNums.append(contentsOf: (p.channels ?? []).map { $0.channelNumber }) }
-        let base = rawNums.contains(0) ? 0 : (rawNums.min() == 1 ? 1 : 0)
-        var hfp: [Int] = []
-        var builtIn: [Int] = []
-        for p in session.currentRoute.outputs {
-            let nums = (p.channels ?? []).map { $0.channelNumber - base }.filter { $0 >= 0 && $0 < channels }
-            if p.portType == .bluetoothHFP { hfp.append(contentsOf: nums) }
-            else if p.portType == .builtInSpeaker || p.portType == .builtInReceiver { builtIn.append(contentsOf: nums) }
-        }
-        // Tone-test verified fallback: HFP pair 0/1, built-in pair 2/3.
-        if hfp.isEmpty || builtIn.isEmpty {
-            hfp = channels > 1 ? [0, 1] : (channels > 0 ? [0] : [])
-            builtIn = channels > 3 ? [2, 3] : (channels > 2 ? [2] : [])
-        }
-        // HFP pair carries source 0 (iPhone mic / uplink).
-        for i in hfp where i < channels { map[i] = 0 }
-        // Built-in pair carries source 1 (far end). In earpiece mode only the
-        // calibrated earpiece channel is unmuted; speaker mode uses both.
+        // Tone-test verified dualRoute order: HFP pair 0/1 first, built-in
+        // speaker pair 2/3 second. AVAudioSession's per-port channelNumber is
+        // 1..N inside each port and does not reveal this global order.
+        if channels > 0 { map[0] = 0 }
+        if channels > 1 { map[1] = 0 }
         if isSpeaker {
-            for i in builtIn where i < channels { map[i] = 1 }
-        } else if !builtIn.isEmpty {
-            let idx = (earpieceChannel == 2) ? 0 : min(1, builtIn.count - 1)
-            let ch = builtIn[idx]
-            if ch < channels { map[ch] = 1 }
+            if channels > 2 { map[2] = 1 }
+            if channels > 3 { map[3] = 1 }
+        } else {
+            let ch = (earpieceChannel == 2) ? 2 : 3
+            if channels > ch { map[ch] = 1 }
         }
         return map
     }
