@@ -371,14 +371,7 @@ final class PhoneModel: ObservableObject {
     private var bleVolumeSetForCall = false
     private var bleWatchdogTimer: Timer?
     private var bleConfigObserver: NSObjectProtocol?
-    private var bleRouteObserver: NSObjectProtocol?
     private var bleLastConfigRestart: Date?
-    /// True while the fallback 2-ch engine is running because AVAudioSession
-    /// did not yet expose a BluetoothHFP route. The watchdog polls the route
-    /// and rebuilds into the 4-ch dualRoute crossbar once HFP appears.
-    private var bleMinimalEngine = false
-    private var bleLastHfpProbe = Date.distantPast
-    private var bleLastHfpState = ""
     private var lanCallId: String?
     /// After tapping Accept, the SIM phone needs a moment to report conn=1.
     /// Until this passes, a "not in call" poll must not end the call.
@@ -782,8 +775,7 @@ final class PhoneModel: ObservableObject {
         try? session.setActive(true)
         appendLog("BLE local output: \(isSpeaker ? "speaker" : "earpiece ch \(earpieceChannel)")")
         let hasHFP = session.currentRoute.inputs.contains { $0.portType == .bluetoothHFP }
-        let avail = (session.availableInputs ?? []).map { $0.portType.rawValue }.joined(separator: ",")
-        appendLog("BLE audio: \(CallKitDiagnostics.audioSessionDescription) hfp=\(hasHFP) availIn=[\(avail)]")
+        appendLog("BLE audio: \(CallKitDiagnostics.audioSessionDescription) hfp=\(hasHFP)")
         bleAudioRetry = 0
         // Start the engine even when the HFP route is not visible yet. The
         // engine's input I/O is what makes iOS open the HFP SCO; waiting for
@@ -808,21 +800,6 @@ final class PhoneModel: ObservableObject {
             if let last = self.bleLastConfigRestart, now.timeIntervalSince(last) < 1.5 { return }
             self.bleLastConfigRestart = now
             self.appendLog("BLE engine configuration changed -> rebuilding for SCO")
-            self.restartBleAudio()
-        }
-        bleRouteObserver = NotificationCenter.default.addObserver(
-            forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            guard let self, self.bleActive, self.callState.isInCall, self.bleMinimalEngine else { return }
-            let session = AVAudioSession.sharedInstance()
-            let hasHFP = session.currentRoute.inputs.contains { $0.portType == .bluetoothHFP }
-            let availHFP = (session.availableInputs ?? []).contains { $0.portType == .bluetoothHFP }
-            self.appendLog("BLE route changed while waiting for HFP: route=\(hasHFP) avail=\(availHFP)")
-            guard hasHFP || availHFP else { return }
-            let now = Date()
-            if let last = self.bleLastConfigRestart, now.timeIntervalSince(last) < 1.0 { return }
-            self.bleLastConfigRestart = now
-            self.appendLog("BLE HFP route appeared -> rebuilding for SCO")
             self.restartBleAudio()
         }
         let input = engine.inputNode
@@ -868,7 +845,6 @@ final class PhoneModel: ObservableObject {
             player.play()
             bleEngine = engine
             blePlayer = player
-            bleMinimalEngine = false
             bleLastTapAt = Date()
             bleHfpZeroSince = nil
             startBleWatchdog()
@@ -915,9 +891,6 @@ final class PhoneModel: ObservableObject {
             bleEngine = engine
             blePlayer = player
             bleStereoFormat = stereoFormat
-            bleMinimalEngine = true
-            bleLastHfpProbe = Date.distantPast
-            bleLastHfpState = ""
             bleLastTapAt = Date()
             bleHfpZeroSince = nil
             startBleWatchdog()
@@ -1063,42 +1036,18 @@ final class PhoneModel: ObservableObject {
     /// player stream.
     private func bleCrossbarMap(_ channels: Int) -> [Int32] {
         var map = [Int32](repeating: -1, count: channels)
-        // Derive the HFP and built-in port offsets from the current route.
-        // With one clean Bluetooth entry this is HFP=0, speaker=2 (the
-        // tone-tested layout), but iOS can reorder ports (for example while a
-        // stale duplicate Digit entry is connected). Hard-coding 2/3 in that
-        // state fed the iPhone mic back into its own earpiece. Fall back to
-        // the tested layout if the route metadata is not usable.
-        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
-        var hfpOffset: Int?
-        var speakerOffset: Int?
-        var offset = 0
-        for p in outputs {
-            let n = max(p.channels?.count ?? 1, 1)
-            if p.portType == .bluetoothHFP, hfpOffset == nil { hfpOffset = offset }
-            if p.portType == .builtInSpeaker, speakerOffset == nil { speakerOffset = offset }
-            offset += n
-        }
-        var hfp = hfpOffset ?? 0
-        var spk = speakerOffset ?? 2
-        if hfp + 2 > channels || spk + 2 > channels {
-            hfp = 0
-            spk = 2
-        }
         // HFP pair carries the iPhone mic (near end) to the Digit.
-        if hfp < channels { map[hfp] = 0 }
-        if hfp + 1 < channels { map[hfp + 1] = 0 }
-        // Built-in pair: the calibrated earpiece channel is the second
-        // channel of the built-in speaker pair (3 when speaker starts at 2).
-        // In earpiece mode only that channel gets the far end; speaker mode
-        // uses both built-in channels.
+        if channels > 0 { map[0] = 0 }
+        if channels > 1 { map[1] = 0 }
+        // Built-in pair: channel 3 is the earpiece on iPhone SE 2, channel 2 is
+        // the bottom speaker. In earpiece mode only the calibrated channel gets
+        // the far end; the other channel is silenced. Speaker mode uses both.
         if isSpeaker {
-            if spk < channels { map[spk] = 1 }
-            if spk + 1 < channels { map[spk + 1] = 1 }
+            if channels > 2 { map[2] = 1 }
+            if channels > 3 { map[3] = 1 }
         } else {
-            let rel = (earpieceChannel == 2) ? 0 : 1
-            let ch = spk + rel
-            if ch < channels { map[ch] = 1 }
+            let ch = (earpieceChannel == 2) ? 2 : 3
+            if channels > ch { map[ch] = 1 }
         }
         return map
     }
@@ -1279,28 +1228,6 @@ final class PhoneModel: ObservableObject {
                 appendLog("SCO up -> system volume \(Int((Double(v) * 100).rounded()))% (\(isSpeaker ? "speaker" : "earpiece"))")
             }
         }
-        if bleMinimalEngine {
-            // The fallback minimal engine is only meant to bridge the gap until
-            // iOS exposes the BluetoothHFP port. If that port is available but
-            // the active route is still Speaker, rebuild into the dualRoute
-            // crossbar; otherwise log the available route (throttled) so a
-            // stuck HFP/AVAudioSession state is visible in diagnostics.
-            let session = AVAudioSession.sharedInstance()
-            let routeHFP = session.currentRoute.inputs.contains { $0.portType == .bluetoothHFP }
-            let avail = (session.availableInputs ?? []).map { $0.portType.rawValue }.joined(separator: ",")
-            let availHFP = (session.availableInputs ?? []).contains { $0.portType == .bluetoothHFP }
-            let state = "route=\(routeHFP) avail=[\(avail)]"
-            if state != bleLastHfpState {
-                bleLastHfpState = state
-                appendLog("BLE waiting for HFP route: \(state)")
-            }
-            if (routeHFP || availHFP), now.timeIntervalSince(bleLastHfpProbe) >= 1.0 {
-                bleLastHfpProbe = now
-                appendLog("BLE HFP port available but still minimal -> rebuilding for SCO")
-                restartBleAudio()
-                return
-            }
-        }
         if let last = bleLastTapAt, now.timeIntervalSince(last) > 4.0 {
             recoverBleAudio("no input frames for \(Int(now.timeIntervalSince(last)))s")
             return
@@ -1338,11 +1265,6 @@ final class PhoneModel: ObservableObject {
             NotificationCenter.default.removeObserver(observer)
             bleConfigObserver = nil
         }
-        if let observer = bleRouteObserver {
-            NotificationCenter.default.removeObserver(observer)
-            bleRouteObserver = nil
-        }
-        bleMinimalEngine = false
         bleWatchdogTimer?.invalidate()
         bleWatchdogTimer = nil
         bleReconnectTimer?.invalidate()
