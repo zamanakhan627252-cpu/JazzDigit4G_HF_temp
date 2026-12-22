@@ -241,12 +241,16 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
                 self.stopHangupRetryTimer()
                 return
             }
-            if Date() >= self.hangupDeadline {
-                if !self.isReady {
+            // While the link is down, do not write every 1.5 s: the ready
+            // handler flushes pendingHangup as soon as the link comes up.
+            if !self.ble.isUp {
+                if Date() >= self.hangupDeadline {
                     self.hangupDeadline = Date().addingTimeInterval(180)
                     prbleLog("hangup still pending (link down)")
-                    return
                 }
+                return
+            }
+            if Date() >= self.hangupDeadline {
                 prbleLog("hangup retry timeout")
                 self.hangupUntilEnded = false
                 self.pendingHangup = false
