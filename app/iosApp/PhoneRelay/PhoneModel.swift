@@ -818,8 +818,14 @@ final class PhoneModel: ObservableObject {
         let session = AVAudioSession.sharedInstance()
         let hwInFormat = input.inputFormat(forBus: 0)
         let hwInCh = max(Int(hwInFormat.channelCount), session.maximumInputNumberOfChannels)
-        appendLog("BLE ports in=" + session.currentRoute.inputs.map { "\($0.portType.rawValue)x\($0.channels?.count ?? -1)" }.joined(separator: ",")
-            + " out=" + session.currentRoute.outputs.map { "\($0.portType.rawValue)x\($0.channels?.count ?? -1)" }.joined(separator: ",")
+        let portCh = { (ports: [AVAudioSessionPortDescription]) -> String in
+            ports.map { p in
+                let nums = (p.channels ?? []).map { String($0.channelNumber) }.joined(separator: ",")
+                return "\(p.portType.rawValue)x\(p.channels?.count ?? -1)" + (nums.isEmpty ? "" : "[\(nums)]")
+            }.joined(separator: ",")
+        }
+        appendLog("BLE ports in=" + portCh(session.currentRoute.inputs)
+            + " out=" + portCh(session.currentRoute.outputs)
             + " hwInCh=\(hwInCh)")
 
         // ---- INPUT: [built-in mic, HFP] ----
@@ -1015,6 +1021,19 @@ final class PhoneModel: ObservableObject {
     /// to the first (built-in mic) port.
     private func bleInputMap(hardwareChannels: Int) -> [Int32]? {
         let session = AVAudioSession.sharedInstance()
+        // Preferred: the route's own channel numbers (global hardware indices).
+        // After a forget/re-pair iOS can expose the built-in mic and HFP in a
+        // different order; offsets from the port list would then put the iPhone
+        // mic on the HFP uplink and the far end on the earpiece (mic loopback).
+        var chMic: Int32?
+        var chHfp: Int32?
+        for p in session.currentRoute.inputs {
+            let nums = (p.channels ?? []).map { $0.channelNumber }.filter { $0 >= 0 && $0 < hardwareChannels }
+            if p.portType == .builtInMic, chMic == nil, let n = nums.first { chMic = Int32(n) }
+            if p.portType == .bluetoothHFP, chHfp == nil, let n = nums.first { chHfp = Int32(n) }
+        }
+        if let mic = chMic, let hfp = chHfp, mic != hfp { return [mic, hfp] }
+        // Fallback: offsets in the order currentRoute lists the ports.
         var ports: [(type: AVAudioSession.Port, channels: Int)] = []
         for p in session.currentRoute.inputs {
             ports.append((p.portType, p.channels?.count ?? 1))
@@ -1042,18 +1061,31 @@ final class PhoneModel: ObservableObject {
     /// player stream.
     private func bleCrossbarMap(_ channels: Int) -> [Int32] {
         var map = [Int32](repeating: -1, count: channels)
-        // HFP pair carries the iPhone mic (near end) to the Digit.
-        if channels > 0 { map[0] = 0 }
-        if channels > 1 { map[1] = 0 }
-        // Built-in pair: channel 3 is the earpiece on iPhone SE 2, channel 2 is
-        // the bottom speaker. In earpiece mode only the calibrated channel gets
-        // the far end; the other channel is silenced. Speaker mode uses both.
+        let session = AVAudioSession.sharedInstance()
+        // Use the route's own channel numbers so a forget/re-pair that swaps
+        // the dualRoute pair order cannot route the iPhone mic to the earpiece.
+        var hfp: [Int] = []
+        var builtIn: [Int] = []
+        for p in session.currentRoute.outputs {
+            let nums = (p.channels ?? []).map { $0.channelNumber }.filter { $0 >= 0 && $0 < channels }
+            if p.portType == .bluetoothHFP { hfp.append(contentsOf: nums) }
+            else if p.portType == .builtInSpeaker || p.portType == .builtInReceiver { builtIn.append(contentsOf: nums) }
+        }
+        // Tone-test verified fallback: HFP pair 0/1, built-in pair 2/3.
+        if hfp.isEmpty || builtIn.isEmpty {
+            hfp = channels > 1 ? [0, 1] : (channels > 0 ? [0] : [])
+            builtIn = channels > 3 ? [2, 3] : (channels > 2 ? [2] : [])
+        }
+        // HFP pair carries source 0 (iPhone mic / uplink).
+        for i in hfp where i < channels { map[i] = 0 }
+        // Built-in pair carries source 1 (far end). In earpiece mode only the
+        // calibrated earpiece channel is unmuted; speaker mode uses both.
         if isSpeaker {
-            if channels > 2 { map[2] = 1 }
-            if channels > 3 { map[3] = 1 }
-        } else {
-            let ch = (earpieceChannel == 2) ? 2 : 3
-            if channels > ch { map[ch] = 1 }
+            for i in builtIn where i < channels { map[i] = 1 }
+        } else if !builtIn.isEmpty {
+            let idx = (earpieceChannel == 2) ? 0 : min(1, builtIn.count - 1)
+            let ch = builtIn[idx]
+            if ch < channels { map[ch] = 1 }
         }
         return map
     }

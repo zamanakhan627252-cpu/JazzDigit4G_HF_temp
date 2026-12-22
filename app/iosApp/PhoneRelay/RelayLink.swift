@@ -289,6 +289,7 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
     }
 
     private var attestRetryTimer: Timer?
+    private var attestRetryTick = 0
     private var attestNonces: [Data] = []
     private var lastChalAt = Date.distantPast
 
@@ -298,6 +299,7 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
     /// check failed and the app answered AUTHNO forever.
     private func beginAttestationWithRetry() {
         beginAttestation()
+        attestRetryTick = 0
         attestRetryTimer?.invalidate()
         attestRetryTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
@@ -307,6 +309,17 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
                 return
             }
             if Date().timeIntervalSince(self.lastChalAt) < 10 { return }
+            self.attestRetryTick += 1
+            // No attestation after 10s+: the LE link may be unencrypted or the
+            // Digit lost our CCCD subscription (restored stale connection after
+            // a forget/re-pair). Ask the Digit to start LE pairing, and every
+            // other retry force a fresh CCCD subscription.
+            if self.attestRetryTick == 1 || self.attestRetryTick % 3 == 0 {
+                if self.ble.sendLine("PAIR", force: true) { prbleLog("pair.request sent (attest retry)") }
+            }
+            if self.attestRetryTick == 2 || self.attestRetryTick % 6 == 0 {
+                self.ble.forceResubscribeNow()
+            }
             prbleLog("attest.retry")
             self.beginAttestation()
         }
@@ -631,6 +644,20 @@ final class BleLink: NSObject {
         delegate?.bleLink(self, ready: true)
     }
 
+    /// Drop and re-enable the TX notifications so the peripheral receives a
+    /// fresh CCCD write. Needed when CoreBluetooth restored a stale subscription
+    /// after a forget/re-pair and the Digit's per-connection notify flag is 0.
+    func forceResubscribeNow() {
+        guard let p = peripheral, p.state == .connected, let tx = txChar else { return }
+        prbleLog("notify.resubscribe")
+        forceResubscribe = true
+        if tx.isNotifying {
+            p.setNotifyValue(false, for: tx)
+        } else {
+            p.setNotifyValue(true, for: tx)
+        }
+    }
+
     func start() {
         prbleLog("ble.start existing=\(central == nil ? "no" : "yes")")
         guard central == nil else {
@@ -886,8 +913,12 @@ final class BleLink: NSObject {
     // MARK: sending
 
     @discardableResult
-    func sendLine(_ line: String) -> Bool {
-        guard isUp, var data = (line + "\n").data(using: .utf8) else { return false }
+    func sendLine(_ line: String, force: Bool = false) -> Bool {
+        // `force` is only for the pre-subscription PAIR/REPAIR request: the
+        // encrypted CCCD write can fail after a forget/re-pair while RX itself
+        // is a plain (unencrypted) write.
+        let canSend = force ? (peripheral?.state == .connected && rxChar != nil) : isUp
+        guard canSend, var data = (line + "\n").data(using: .utf8) else { return false }
         // A lost didWriteValueFor callback used to leave `writing` stuck true,
         // silently queueing every later command (DIAL included) forever.
         if writing && Date().timeIntervalSince(lastWriteAt) > 2.0 {
@@ -1154,8 +1185,17 @@ extension BleLink: CBPeripheralDelegate {
             // retrying for as long as the link stays connected.
             if characteristic.uuid == BleLink.txUUID {
                 notifyRetries += 1
+                let msg = error.localizedDescription
+                let authIssue = msg.localizedCaseInsensitiveContains("encryption")
+                    || msg.localizedCaseInsensitiveContains("authentication")
+                if authIssue && (notifyRetries == 1 || notifyRetries % 15 == 0) {
+                    // After a forget/re-pair the LE link can be unencrypted
+                    // while the Digit still holds an old bond; iOS then never
+                    // shows a pairing prompt. Ask the Digit to start LE pairing.
+                    if sendLine("PAIR", force: true) { prbleLog("pair.request sent") }
+                }
                 if notifyRetries <= 5 || notifyRetries % 15 == 0 {
-                    prbleLog("notify.error=\(error.localizedDescription) retry=\(notifyRetries)")
+                    prbleLog("notify.error=\(msg) retry=\(notifyRetries)")
                 }
                 scheduleNotifyRetry()
             }
@@ -1182,8 +1222,13 @@ extension BleLink: CBPeripheralDelegate {
         notifyRetryTimer?.invalidate()
         notifyRetryTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: false) { [weak self] _ in
             guard let self, let tx = self.txChar,
-                  self.peripheral?.state == .connected, !tx.isNotifying else { return }
-            self.peripheral?.setNotifyValue(true, for: tx)
+                  self.peripheral?.state == .connected else { return }
+            if self.forceResubscribe {
+                if tx.isNotifying { self.peripheral?.setNotifyValue(false, for: tx) }
+                else { self.peripheral?.setNotifyValue(true, for: tx) }
+            } else if !tx.isNotifying {
+                self.peripheral?.setNotifyValue(true, for: tx)
+            }
         }
     }
 
