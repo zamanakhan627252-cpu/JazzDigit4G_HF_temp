@@ -110,7 +110,7 @@ struct RecentsView: View {
                         Text("Missed").tag(true)
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 200)
+                    .frame(maxWidth: 190)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {

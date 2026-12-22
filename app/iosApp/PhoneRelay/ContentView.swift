@@ -112,6 +112,12 @@ struct ContentView: View {
         } message: {
             Text(model.lastError ?? "")
         }
+        .alert("Check Bluetooth device type", isPresented: $model.showDeviceTypePrompt) {
+            Button("Continue") { model.confirmDeviceTypeAndPlaceCall() }
+            Button("Cancel", role: .cancel) { model.cancelDeviceTypePrompt() }
+        } message: {
+            Text("In Settings → Bluetooth → Digit4G-Relay → Device Type, choose Headphone. If it is not Headphone, call audio can loop back (your mic may play in the earpiece). Tap Continue to place the call anyway.")
+        }
         .alert("Two phones are using this account", isPresented: $showOverlapPrompt) {
             Button("Use this iPhone") {
                 Task {

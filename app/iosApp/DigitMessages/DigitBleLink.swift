@@ -75,64 +75,11 @@ final class DigitBleLink: NSObject {
     private var attemptGen = 0
     private var connectTimeouts = 0
     private var connectFailures = 0
-    private var connectStartedAt: Date?
-    private var writeWatchdogTimer: Timer?
-    private static let connectTimeout: TimeInterval = 20.0
-    private static let setupTimeout: TimeInterval = 30.0
-
-    private enum WatchdogPhase {
-        case connecting
-        case setup
-    }
 
     @discardableResult
     private func nextGen() -> Int {
         attemptGen += 1
         return attemptGen
-    }
-
-    private func armConnectWatchdog(gen: Int, after seconds: TimeInterval, phase: WatchdogPhase) {
-        connectTimeoutTimer?.invalidate()
-        let timer = Timer(timeInterval: seconds, repeats: false) { [weak self] _ in
-            self?.connectWatchdogFired(gen: gen, phase: phase)
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        connectTimeoutTimer = timer
-    }
-
-    private func cancelConnectWatchdog() {
-        connectTimeoutTimer?.invalidate()
-        connectTimeoutTimer = nil
-        connectStartedAt = nil
-    }
-
-    private func connectWatchdogFired(gen: Int, phase: WatchdogPhase) {
-        guard gen == attemptGen else { return }
-        connectTimeoutTimer = nil
-        guard !userStopped, !isUp, let p = peripheral else { return }
-        switch phase {
-        case .connecting:
-            guard p.state == .connecting else { return }
-            if attachToConnected() { return }
-            dmLog("connect.timeout -> retry")
-        case .setup:
-            guard p.state == .connected else { return }
-            dmLog("setup.timeout -> retry")
-        }
-        nextGen()
-        connectStartedAt = nil
-        stopFastAttach()
-        peripheral = nil
-        rxChar = nil
-        txChar = nil
-        writing = false
-        txQueue.removeAll()
-        rxBuffer.removeAll()
-        central?.cancelPeripheralConnection(p)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            guard let self, !self.userStopped, !self.isUp else { return }
-            self.reconnect()
-        }
     }
 
     // MARK: lifecycle
@@ -158,7 +105,6 @@ final class DigitBleLink: NSObject {
                 nextGen()
                 connectTimeoutTimer?.invalidate()
                 connectTimeoutTimer = nil
-                connectStartedAt = nil
                 stopFastAttach()
                 central.stopScan()
                 if let p = peripheral, p.state != .connected {
@@ -201,9 +147,6 @@ final class DigitBleLink: NSObject {
         notifyRetryTimer = nil
         connectTimeoutTimer?.invalidate()
         connectTimeoutTimer = nil
-        connectStartedAt = nil
-        writeWatchdogTimer?.invalidate()
-        writeWatchdogTimer = nil
         fastAttachTimer?.invalidate()
         fastAttachTimer = nil
         attestRetryTimer?.invalidate()
@@ -280,15 +223,7 @@ final class DigitBleLink: NSObject {
         peripheral = p
         p.delegate = self
         if p.state == .connected {
-            let gen = nextGen()
-            connectStartedAt = Date()
-            armConnectWatchdog(gen: gen, after: DigitBleLink.setupTimeout, phase: .setup)
             p.discoverServices([DigitBleLink.serviceUUID])
-        } else if p.state == .connecting {
-            let gen = nextGen()
-            connectStartedAt = Date()
-            armConnectWatchdog(gen: gen, after: DigitBleLink.connectTimeout, phase: .connecting)
-            startFastAttach(gen: gen)
         } else {
             connect(p)
         }
@@ -349,8 +284,7 @@ final class DigitBleLink: NSObject {
             return false
         }
         if let current = peripheral, current === p {
-            guard p.state == .connected else { return false }
-            if rxChar == nil || txChar == nil {
+            if p.state == .connected && (rxChar == nil || txChar == nil) {
                 p.discoverServices([DigitBleLink.serviceUUID])
             }
             return true
@@ -358,16 +292,13 @@ final class DigitBleLink: NSObject {
         dmLog("attach.connected id=\(p.identifier.uuidString) name=\(p.name ?? "-") state=\(p.state.rawValue)")
         UserDefaults.standard.set(p.identifier.uuidString, forKey: DigitBleLink.knownKey)
         if p.state == .connected {
-            let gen = nextGen()
-            connectTimeoutTimer?.invalidate()
-            connectTimeoutTimer = nil
+            connectTimeoutTimer?.invalidate(); connectTimeoutTimer = nil
             stopFastAttach()
+            nextGen()
             peripheral = p
             p.delegate = self
             rxChar = nil
             txChar = nil
-            connectStartedAt = Date()
-            armConnectWatchdog(gen: gen, after: DigitBleLink.setupTimeout, phase: .setup)
             p.discoverServices([DigitBleLink.serviceUUID])
         } else {
             connect(p)
@@ -401,14 +332,13 @@ final class DigitBleLink: NSObject {
         p.delegate = self
         rxChar = nil
         txChar = nil
-        connectStartedAt = Date()
         if p.state != .connected {
             central?.connect(p, options: nil)
-            armConnectWatchdog(gen: gen, after: DigitBleLink.connectTimeout, phase: .connecting)
-        } else {
-            armConnectWatchdog(gen: gen, after: DigitBleLink.setupTimeout, phase: .setup)
         }
-        // Single bounded watchdog instead of a 4s cancel loop.
+        // Do not cancel a pending connection on a 4 s timeout: iOS 27's
+        // LeConnectionDenyList blocks a peripheral after repeated outgoing
+        // cancels/disconnects. Let CoreBluetooth keep the attempt pending until
+        // didConnect / didFailToConnect.
         startFastAttach(gen: gen)
     }
 
@@ -433,17 +363,6 @@ final class DigitBleLink: NSObject {
         guard !writing, let peripheral, let rxChar, !txQueue.isEmpty else { return }
         writing = true
         lastWriteAt = Date()
-        writeWatchdogTimer?.invalidate()
-        let timer = Timer(timeInterval: 3.0, repeats: false) { [weak self] _ in
-            guard let self else { return }
-            if self.writing && Date().timeIntervalSince(self.lastWriteAt) > 2.0 {
-                self.writing = false
-                dmLog("write.timeout -> continue")
-                self.pump()
-            }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        writeWatchdogTimer = timer
         peripheral.writeValue(txQueue.removeFirst(), for: rxChar, type: .withResponse)
     }
 
@@ -597,18 +516,14 @@ extension DigitBleLink: CBCentralManagerDelegate {
         dmLog("connected id=\(peripheral.identifier.uuidString)")
         connectTimeouts = 0
         connectFailures = 0
-        let gen = nextGen()
+        nextGen()
         connectTimeoutTimer?.invalidate()
         connectTimeoutTimer = nil
-        connectStartedAt = Date()
         stopFastAttach()
         lastRxAt = Date()
         writing = false
-        writeWatchdogTimer?.invalidate()
-        writeWatchdogTimer = nil
         notifyRetries = 0
         txQueue.removeAll()
-        armConnectWatchdog(gen: gen, after: DigitBleLink.setupTimeout, phase: .setup)
         peripheral.discoverServices([DigitBleLink.serviceUUID])
     }
 
@@ -620,9 +535,6 @@ extension DigitBleLink: CBCentralManagerDelegate {
         dmLog("disconnected error=\(error?.localizedDescription ?? "none")")
         connectTimeoutTimer?.invalidate()
         connectTimeoutTimer = nil
-        connectStartedAt = nil
-        writeWatchdogTimer?.invalidate()
-        writeWatchdogTimer = nil
         stopFastAttach()
         notifyRetryTimer?.invalidate()
         notifyRetryTimer = nil
@@ -669,7 +581,6 @@ extension DigitBleLink: CBCentralManagerDelegate {
         dmLog("connect.failed error=\(error?.localizedDescription ?? "none")")
         connectTimeoutTimer?.invalidate()
         connectTimeoutTimer = nil
-        connectStartedAt = nil
         stopFastAttach()
         self.peripheral = nil
         rxChar = nil
@@ -714,7 +625,6 @@ extension DigitBleLink: CBPeripheralDelegate {
             notifyRetries = 0
             notifyRetryTimer?.invalidate()
             notifyRetryTimer = nil
-            cancelConnectWatchdog()
             delegate?.digitLink(self, ready: rxChar != nil)
         } else {
             // Ready only after the encrypted CCCD write (i.e. after pairing).
@@ -748,7 +658,6 @@ extension DigitBleLink: CBPeripheralDelegate {
             lastRxAt = Date()
             notifyRetryTimer?.invalidate()
             notifyRetryTimer = nil
-            cancelConnectWatchdog()
             delegate?.digitLink(self, ready: rxChar != nil)
         }
     }
@@ -763,11 +672,6 @@ extension DigitBleLink: CBPeripheralDelegate {
     }
 
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
-        writeWatchdogTimer?.invalidate()
-        writeWatchdogTimer = nil
-        if let error {
-            dmLog("write.error=\(error.localizedDescription)")
-        }
         writing = false
         pump()
     }

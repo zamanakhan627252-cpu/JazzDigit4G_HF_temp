@@ -64,13 +64,23 @@ enum RelayCallState: Equatable {
     }
 }
 
-struct RecentCall: Identifiable, Equatable {
-    let id = UUID()
+struct RecentCall: Identifiable, Equatable, Codable {
+    let id: UUID
     let name: String?
     let number: String
     let date: Date
     let incoming: Bool
-    var missed: Bool = false
+    var missed: Bool
+
+    init(id: UUID = UUID(), name: String?, number: String, date: Date,
+         incoming: Bool, missed: Bool = false) {
+        self.id = id
+        self.name = name
+        self.number = number
+        self.date = date
+        self.incoming = incoming
+        self.missed = missed
+    }
 
     var displayName: String { name ?? number }
 }
@@ -117,7 +127,23 @@ final class PhoneModel: ObservableObject {
         }
     }
 
-    @Published var recents: [RecentCall] = []
+    @Published var recents: [RecentCall] = [] {
+        didSet { persistRecents() }
+    }
+    private static let recentsKey = "phoneRelayRecents"
+
+    private func persistRecents() {
+        guard let data = try? JSONEncoder().encode(Array(recents.prefix(200))) else { return }
+        UserDefaults.standard.set(data, forKey: Self.recentsKey)
+    }
+
+    private static func loadRecents() -> [RecentCall] {
+        guard let data = UserDefaults.standard.data(forKey: Self.recentsKey),
+              let decoded = try? JSONDecoder().decode([RecentCall].self, from: data) else {
+            return []
+        }
+        return Array(decoded.prefix(200))
+    }
 
     @Published var contacts: [RelayContact] = []
     @Published var favorites: [RelayContact] = []
@@ -391,12 +417,6 @@ final class PhoneModel: ObservableObject {
     /// Bumped on every end/dial, so a delayed hangup confirmation cannot kill
     /// the call the user started in the meantime.
     private var hangupGeneration = 0
-    /// Outgoing BLE call: set once the Digit sends any STATE for it. If no
-    /// STATE arrives while the link is up and attested, the dial was rejected
-    /// on the SIM side (idle -> idle produces no STATE frame) and the UI must
-    /// not stay stuck on a phantom call.
-    private var bleCallStateAcked = false
-    private var bleDialAckTimer: Timer?
 
     private var lanReconnectTask: Task<Void, Never>?
     private var lanRetryTimer: Timer?
@@ -570,6 +590,9 @@ final class PhoneModel: ObservableObject {
     private var lastEventAt = Date.distantPast
 
     private var pendingIncomingNumber: String?
+    @Published var showDeviceTypePrompt = false
+    private var pendingDialNumber: String?
+    private var pendingPromptedPeripheralID: String?
 
     /// Logs are appended to Documents so a crash, a force-quit, or the app being
     /// killed mid-call does not erase the evidence.
@@ -584,6 +607,7 @@ final class PhoneModel: ObservableObject {
         blockedNumbers = Set(UserDefaults.standard.stringArray(forKey: Self.blockedKey) ?? [])
         notes = UserDefaults.standard.dictionary(forKey: Self.notesKey) as? [String: String] ?? [:]
         deletedContacts = Set(UserDefaults.standard.stringArray(forKey: Self.deletedKey) ?? [])
+        recents = Self.loadRecents()
         let storedLanSub = UserDefaults.standard.integer(forKey: Self.lanSubIdKey)
         selectedLanSubId = storedLanSub > 0 ? storedLanSub : nil
         // The relay rings on the system call screen: CallKit is what gives
@@ -734,6 +758,17 @@ final class PhoneModel: ObservableObject {
                 lastError = "The Digit is not connected over Bluetooth."
                 return
             }
+            // iOS does not expose the Bluetooth "Device Type" setting through a
+            // public API, so we cannot read whether it is Headphone. Instead we
+            // prompt once per paired peripheral before the first call.
+            let pairingID = RelayLinkManager.shared.connectedPeripheralID ?? "unknown"
+            let confirmedID = UserDefaults.standard.string(forKey: "bleDeviceTypeConfirmedID")
+            if confirmedID != pairingID {
+                pendingDialNumber = trimmed
+                pendingPromptedPeripheralID = pairingID
+                showDeviceTypePrompt = true
+                return
+            }
             placeBleCall(trimmed)
             return
         }
@@ -757,6 +792,23 @@ final class PhoneModel: ObservableObject {
         }
 
         lastError = "The Wi-Fi SIM phone is not connected."
+    }
+
+    func confirmDeviceTypeAndPlaceCall() {
+        if let id = pendingPromptedPeripheralID {
+            UserDefaults.standard.set(id, forKey: "bleDeviceTypeConfirmedID")
+        }
+        let number = pendingDialNumber
+        pendingDialNumber = nil
+        pendingPromptedPeripheralID = nil
+        showDeviceTypePrompt = false
+        if let number { placeBleCall(number) }
+    }
+
+    func cancelDeviceTypePrompt() {
+        pendingDialNumber = nil
+        pendingPromptedPeripheralID = nil
+        showDeviceTypePrompt = false
     }
 
     // MARK: - Bluetooth calls
@@ -818,14 +870,8 @@ final class PhoneModel: ObservableObject {
         let session = AVAudioSession.sharedInstance()
         let hwInFormat = input.inputFormat(forBus: 0)
         let hwInCh = max(Int(hwInFormat.channelCount), session.maximumInputNumberOfChannels)
-        let portCh = { (ports: [AVAudioSessionPortDescription]) -> String in
-            ports.map { p in
-                let nums = (p.channels ?? []).map { String($0.channelNumber) }.joined(separator: ",")
-                return "\(p.portType.rawValue)x\(p.channels?.count ?? -1)" + (nums.isEmpty ? "" : "[\(nums)]")
-            }.joined(separator: ",")
-        }
-        appendLog("BLE ports in=" + portCh(session.currentRoute.inputs)
-            + " out=" + portCh(session.currentRoute.outputs)
+        appendLog("BLE ports in=" + session.currentRoute.inputs.map { "\($0.portType.rawValue)x\($0.channels?.count ?? -1)" }.joined(separator: ",")
+            + " out=" + session.currentRoute.outputs.map { "\($0.portType.rawValue)x\($0.channels?.count ?? -1)" }.joined(separator: ",")
             + " hwInCh=\(hwInCh)")
 
         // ---- INPUT: [built-in mic, HFP] ----
@@ -1021,10 +1067,6 @@ final class PhoneModel: ObservableObject {
     /// to the first (built-in mic) port.
     private func bleInputMap(hardwareChannels: Int) -> [Int32]? {
         let session = AVAudioSession.sharedInstance()
-        // Channel numbers reported by AVAudioSession are per-port (1..N), not
-        // global indices (observed: MicrophoneBuiltIn[1], BluetoothHFP[1] and
-        // BluetoothHFP[1,2], Speaker[1,2]), so they cannot order the global
-        // channels. Use the route port order.
         var ports: [(type: AVAudioSession.Port, channels: Int)] = []
         for p in session.currentRoute.inputs {
             ports.append((p.portType, p.channels?.count ?? 1))
@@ -1052,11 +1094,12 @@ final class PhoneModel: ObservableObject {
     /// player stream.
     private func bleCrossbarMap(_ channels: Int) -> [Int32] {
         var map = [Int32](repeating: -1, count: channels)
-        // Tone-test verified dualRoute order: HFP pair 0/1 first, built-in
-        // speaker pair 2/3 second. AVAudioSession's per-port channelNumber is
-        // 1..N inside each port and does not reveal this global order.
+        // HFP pair carries the iPhone mic (near end) to the Digit.
         if channels > 0 { map[0] = 0 }
         if channels > 1 { map[1] = 0 }
+        // Built-in pair: channel 3 is the earpiece on iPhone SE 2, channel 2 is
+        // the bottom speaker. In earpiece mode only the calibrated channel gets
+        // the far end; the other channel is silenced. Speaker mode uses both.
         if isSpeaker {
             if channels > 2 { map[2] = 1 }
             if channels > 3 { map[3] = 1 }
@@ -1335,9 +1378,6 @@ final class PhoneModel: ObservableObject {
         bleLastTapAt = nil
         bleHfpZeroSince = nil
         bleAudioSeenAt = nil
-        bleCallStateAcked = false
-        bleDialAckTimer?.invalidate()
-        bleDialAckTimer = nil
         bleScoMapsApplied = false
         bleVolumeSetForCall = false
         callKitAudioActive = false
@@ -1354,11 +1394,9 @@ final class PhoneModel: ObservableObject {
             resetCall()
             return
         }
-        // Only a DIAL that actually went out supersedes a still-retrying
-        // HANGUP from the previous call. If the link was down and DIAL failed,
-        // the queued HANGUP must stay so the old call still ends on reconnect.
+        // A DIAL that actually went out supersedes a queued HANGUP from the
+        // previous call; if the dial failed above, keep it queued.
         RelayLinkManager.shared.cancelPendingHangup()
-        scheduleBleDialAckCheck(generation: hangupGeneration)
         appendLog("audio starts after DIAL to open SCO")
         configureBleAudio()
         callKit.startOutgoingCall(number: number) { [weak self] uuid in
@@ -1367,28 +1405,6 @@ final class PhoneModel: ObservableObject {
         }
         // Do not fake a connected call. The Digit sends STATE DIALING/ACTIVE;
         // if the BLE link is lost, the reconnect path keeps the UI and retries.
-    }
-
-    /// Abort an outgoing BLE call that never produced any STATE frame while
-    /// the link was up and attested. A rejected dial (e.g. invalid number)
-    /// leaves debug.digit.callstate on idle, so the Digit emits no STATE at
-    /// all; without this the app's SCO-audio heuristic kept a phantom
-    /// "Connected" screen up indefinitely. If the link is down we do nothing:
-    /// the reconnect path delivers the Digit's current state on attestation.
-    private func scheduleBleDialAckCheck(generation: Int) {
-        bleDialAckTimer?.invalidate()
-        let timer = Timer(timeInterval: 20.0, repeats: false) { [weak self] _ in
-            guard let self else { return }
-            guard self.bleActive, self.hangupGeneration == generation,
-                  !self.bleCallStateAcked, self.callState.isInCall else { return }
-            guard RelayLinkManager.shared.isReady, RelayLinkManager.shared.isAttested else { return }
-            self.appendLog("DIAL not acknowledged after 20s -> aborting")
-            RelayLinkManager.shared.cancelPendingHangup()
-            RelayLinkManager.shared.hangupOnce()
-            self.resetCall()
-        }
-        bleDialAckTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
     }
 
     private func handleBleIncoming(_ number: String) {
@@ -1457,11 +1473,6 @@ final class PhoneModel: ObservableObject {
 
     private func handleBleState(_ state: String) {
         guard bleActive else { return }
-        if state == "ACTIVE" || state == "DIALING" || state == "HELD" || state == "ENDED" {
-            bleCallStateAcked = true
-            bleDialAckTimer?.invalidate()
-            bleDialAckTimer = nil
-        }
         let number = bleCallNumber ?? callState.number ?? "Unknown"
         switch state {
         case "ACTIVE":
@@ -1942,9 +1953,6 @@ final class PhoneModel: ObservableObject {
         number = ""
         pendingIncomingNumber = nil
         callStartedAt = nil
-        bleCallStateAcked = false
-        bleDialAckTimer?.invalidate()
-        bleDialAckTimer = nil
         lanPollTimer?.invalidate()
         lanPollTimer = nil
         bleReconnectTimer?.invalidate()
@@ -1961,7 +1969,6 @@ final class PhoneModel: ObservableObject {
         lan.systemOwnsAudioRoute = false
         lanActive = false
         lan.stopAudio()
-        let hadCallKitAudio = callKitAudioActive
         callKitAudioActive = false
         pendingCallKitConnected = false
         bleActive = false
@@ -1972,16 +1979,9 @@ final class PhoneModel: ObservableObject {
         bleHfpZeroSince = nil
         stopBleEngine()
         if RelayLinkMode.current == .bluetooth {
-            if hadCallKitAudio {
-                // Wait for CallKit's didDeactivateAudio callback (SCO down) or
-                // a short fallback if the system never sends it.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                    guard let self, !self.bleActive, self.callState == .idle else { return }
-                    RelayLinkManager.shared.callEndedAndAudioStopped()
-                }
-            } else {
-                RelayLinkManager.shared.callEndedAndAudioStopped()
-            }
+            // Reconnect aggressively as soon as the call is over (and again when
+            // CallKit finishes deactivating the audio/SCO session).
+            RelayLinkManager.shared.callEndedAndAudioStopped()
         }
         // Do not let the next STATE poll re-adopt the call that just closed.
         lanIgnoreAdoptUntil = Date().addingTimeInterval(6)

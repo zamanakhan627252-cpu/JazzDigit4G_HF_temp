@@ -48,125 +48,8 @@ struct KeypadView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                HStack {
-                    Spacer()
-                    if !model.number.isEmpty {
-                        Button {
-                            sheet = .contact
-                        } label: {
-                            Image(systemName: "person.crop.circle.badge.plus")
-                                .font(.system(size: 23, weight: .regular))
-                                .foregroundStyle(.primary)
-                        }
-                    }
-                }
-                .frame(height: 30)
-                .padding(.horizontal, 30)
-                .padding(.top, 2)
-
-                Text(model.number.isEmpty ? " " : model.number)
-                    .font(.system(size: 42, weight: .light))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.4)
-                    .frame(height: 52)
-
-                // Fixed slot: the suggestion never pushes the keypad down.
-                ZStack {
-                    if let match = matchingContact {
-                        Button {
-                            model.number = match.number
-                        } label: {
-                            HStack(spacing: 7) {
-                                Image(systemName: "person.crop.circle.fill")
-                                    .foregroundStyle(.secondary)
-                                Text(pillName(match, digits: matchDigits))
-                                Text(pillNumber(match, digits: matchDigits))
-                            }
-                            .font(.system(size: 20))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.7)
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 9)
-                            .background(Color(.secondarySystemBackground), in: Capsule())
-                            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.05)))
-                        }
-                        .buttonStyle(.plain)
-                        .transition(.opacity)
-                    }
-                }
-                .frame(height: 46)
-                .padding(.horizontal, 22)
-
-                Spacer().frame(height: 24)
-
-                LazyVGrid(
-                    columns: Array(repeating: GridItem(.fixed(68), spacing: 28), count: 3),
-                    alignment: .center,
-                    spacing: 11
-                ) {
-                    ForEach(keys) { key in
-                        let plus: (() -> Void)? = key.id == "0"
-                            ? { model.append("+") }
-                            : nil
-                        KeypadButton(
-                            digit: key.id,
-                            letters: key.letters,
-                            onLongPress: plus
-                        ) {
-                            model.append(key.id)
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity)
-
-                Spacer().frame(height: 6)
-
-                ZStack {
-                    Button {
-                        model.placeCall()
-                    } label: {
-                        Image(systemName: "phone.fill")
-                            .font(.system(size: 27, weight: .semibold))
-                            .frame(width: 68, height: 68)
-                            .foregroundStyle(.white)
-                            .background(Color.green)
-                            .clipShape(Circle())
-                    }
-                    .disabled(model.number.trimmingCharacters(in: .whitespaces).isEmpty)
-                    .opacity(model.number.trimmingCharacters(in: .whitespaces).isEmpty ? 0.35 : 1)
-
-                    HStack {
-                        Spacer()
-                        if !model.number.isEmpty {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(.primary)
-                                .frame(width: 52, height: 32)
-                                .background(Color(.systemGray5), in: ClearTagShape())
-                                .contentShape(ClearTagShape())
-                                .onTapGesture {
-                                    model.backspace()
-                                }
-                                .onLongPressGesture(minimumDuration: 0.28, maximumDistance: 30, pressing: { pressing in
-                                    if pressing {
-                                        beginClearPress()
-                                    } else {
-                                        endClearPress()
-                                    }
-                                }, perform: {})
-                                .transition(.opacity)
-                        }
-                    }
-                    .padding(.horizontal, 52)
-                }
-
-                Spacer(minLength: 0)
-
-                if model.lan.connected {
-                    simMenu
-                        .padding(.bottom, 6)
-                }
+            GeometryReader { geo in
+                keypadContent(in: geo.size)
             }
             .toolbar(.hidden, for: .navigationBar)
             .sheet(item: $sheet) { which in
@@ -191,6 +74,150 @@ struct KeypadView: View {
                 if on, model.selectedLanSubId == nil, let first = model.lan.sims.first {
                     model.selectedLanSubId = first.subId
                 }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func keypadContent(in size: CGSize) -> some View {
+        let w = size.width
+        let h = size.height
+        let hPad = max(14, min(30, w * 0.06))
+        let gridSpacingX = max(10, min(28, w * 0.055))
+        let gridSpacingY = max(6, min(14, h * 0.014))
+        let numberH = max(42, min(52, h * 0.088))
+        let pillH = max(36, min(46, h * 0.078))
+        let gapTop = max(8, min(24, h * 0.036))
+        let gapBottom = max(4, min(8, h * 0.011))
+        let callSize = max(50, min(70, min(w * 0.19, h * 0.11)))
+        let simReserve: CGFloat = model.lan.connected ? 26 : 0
+        let reserved = 30 + numberH + pillH + gapTop + gapBottom + callSize + simReserve
+        let keyByWidth = (w - 2 * hPad - 2 * gridSpacingX) / 3
+        let keyByHeight = (h - reserved - 3 * gridSpacingY) / 4
+        let keySize = max(42, min(84, min(keyByWidth, keyByHeight)))
+        let clearW = max(40, min(52, callSize * 0.76))
+        let clearH = max(26, min(32, callSize * 0.47))
+        let clearPad = max(20, min(52, w * 0.14))
+
+        VStack(spacing: 0) {
+            HStack {
+                Spacer()
+                if !model.number.isEmpty {
+                    Button {
+                        sheet = .contact
+                    } label: {
+                        Image(systemName: "person.crop.circle.badge.plus")
+                            .font(.system(size: min(23, max(19, w * 0.058)), weight: .regular))
+                            .foregroundStyle(.primary)
+                    }
+                }
+            }
+            .frame(height: 30)
+            .padding(.horizontal, hPad)
+            .padding(.top, 2)
+
+            Text(model.number.isEmpty ? " " : model.number)
+                .font(.system(size: min(42, max(32, w * 0.11)), weight: .light))
+                .lineLimit(1)
+                .minimumScaleFactor(0.4)
+                .frame(height: numberH)
+
+            // Fixed slot: the suggestion never pushes the keypad down.
+            ZStack {
+                if let match = matchingContact {
+                    Button {
+                        model.number = match.number
+                    } label: {
+                        HStack(spacing: 7) {
+                            Image(systemName: "person.crop.circle.fill")
+                                .foregroundStyle(.secondary)
+                            Text(pillName(match, digits: matchDigits))
+                            Text(pillNumber(match, digits: matchDigits))
+                        }
+                        .font(.system(size: min(20, max(16, w * 0.05))))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 7)
+                        .background(Color(.secondarySystemBackground), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.05)))
+                    }
+                    .buttonStyle(.plain)
+                    .transition(.opacity)
+                }
+            }
+            .frame(height: pillH)
+            .padding(.horizontal, max(14, hPad * 0.75))
+
+            Spacer().frame(height: gapTop)
+
+            LazyVGrid(
+                columns: Array(repeating: GridItem(.fixed(keySize), spacing: gridSpacingX), count: 3),
+                alignment: .center,
+                spacing: gridSpacingY
+            ) {
+                ForEach(keys) { key in
+                    let plus: (() -> Void)? = key.id == "0"
+                        ? { model.append("+") }
+                        : nil
+                    KeypadButton(
+                        digit: key.id,
+                        letters: key.letters,
+                        size: keySize,
+                        onLongPress: plus
+                    ) {
+                        model.append(key.id)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+
+            Spacer().frame(height: gapBottom)
+
+            ZStack {
+                Button {
+                    model.placeCall()
+                } label: {
+                    Image(systemName: "phone.fill")
+                        .font(.system(size: callSize * 0.4, weight: .semibold))
+                        .frame(width: callSize, height: callSize)
+                        .foregroundStyle(.white)
+                        .background(Color.green)
+                        .clipShape(Circle())
+                }
+                .disabled(model.number.trimmingCharacters(in: .whitespaces).isEmpty)
+                .opacity(model.number.trimmingCharacters(in: .whitespaces).isEmpty ? 0.35 : 1)
+
+                HStack {
+                    Spacer()
+                    if !model.number.isEmpty {
+                        Image(systemName: "xmark")
+                            .font(.system(size: min(16, max(12, clearH * 0.5)), weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .frame(width: clearW, height: clearH)
+                            .background(Color(.systemGray5), in: ClearTagShape())
+                            .contentShape(ClearTagShape())
+                            .onTapGesture {
+                                model.backspace()
+                            }
+                            .onLongPressGesture(minimumDuration: 0.28, maximumDistance: 30, pressing: { pressing in
+                                if pressing {
+                                    beginClearPress()
+                                } else {
+                                    endClearPress()
+                                }
+                            }, perform: {})
+                            .transition(.opacity)
+                    }
+                }
+                .padding(.horizontal, clearPad)
+            }
+
+            Spacer(minLength: 0)
+
+            if model.lan.connected {
+                simMenu
+                    .padding(.bottom, 6)
             }
         }
     }
@@ -406,6 +433,7 @@ struct ClearTagShape: Shape {
 struct KeypadButton: View {
     let digit: String
     let letters: String
+    var size: CGFloat = 68
     var onLongPress: (() -> Void)? = nil
     let action: () -> Void
 
@@ -426,19 +454,19 @@ struct KeypadButton: View {
     }
 
     private var tile: some View {
-        VStack(spacing: 3) {
+        VStack(spacing: size * 0.044) {
             Text(digit)
-                .font(.system(size: 33, weight: .regular))
+                .font(.system(size: size * 0.485, weight: .regular))
                 .foregroundStyle(.primary)
-                .offset(y: digit == "*" ? 4 : 0)
+                .offset(y: digit == "*" ? size * 0.06 : 0)
             if !letters.isEmpty {
                 Text(letters)
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .tracking(1.8)
+                    .font(.system(size: size * 0.14, weight: .semibold))
+                    .tracking(size * 0.026)
                     .foregroundStyle(.primary)
             }
         }
-        .frame(width: 68, height: 68)
+        .frame(width: size, height: size)
         .background(Color(.systemBackground), in: Circle())
         .overlay(Circle().strokeBorder(Color.primary.opacity(0.09)))
         .shadow(color: .black.opacity(0.045), radius: 3, y: 1)
