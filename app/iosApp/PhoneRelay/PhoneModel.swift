@@ -1396,7 +1396,8 @@ final class PhoneModel: ObservableObject {
         }
         // A DIAL that actually went out supersedes a queued HANGUP from the
         // previous call; if the dial failed above, keep it queued.
-        RelayLinkManager.shared.cancelPendingHangup()
+        RelayLinkManager.shared.prepareForNewCall()
+        RelayLinkManager.shared.setCallActive(true)
         appendLog("audio starts after DIAL to open SCO")
         configureBleAudio()
         callKit.startOutgoingCall(number: number) { [weak self] uuid in
@@ -1422,6 +1423,7 @@ final class PhoneModel: ObservableObject {
         isSpeaker = false
         bleCallNumber = number
         callState = .incoming(number)
+        RelayLinkManager.shared.setCallActive(true)
         pendingIncomingNumber = number
         lanRingStartedAt = Date()
         usingCallKit = true
@@ -1971,7 +1973,9 @@ final class PhoneModel: ObservableObject {
         lan.stopAudio()
         callKitAudioActive = false
         pendingCallKitConnected = false
+        let endedBleCall = bleActive
         bleActive = false
+        if endedBleCall { RelayLinkManager.shared.setCallActive(false) }
         bleCallNumber = nil
         bleAudioRecoveries = 0
         bleLastRecoveryAt = nil
