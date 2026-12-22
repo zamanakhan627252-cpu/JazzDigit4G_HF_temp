@@ -1025,10 +1025,13 @@ final class PhoneModel: ObservableObject {
         // After a forget/re-pair iOS can expose the built-in mic and HFP in a
         // different order; offsets from the port list would then put the iPhone
         // mic on the HFP uplink and the far end on the earpiece (mic loopback).
+        var rawNums: [Int] = []
+        for p in session.currentRoute.inputs { rawNums.append(contentsOf: (p.channels ?? []).map { $0.channelNumber }) }
+        let base = rawNums.contains(0) ? 0 : (rawNums.min() == 1 ? 1 : 0)
         var chMic: Int32?
         var chHfp: Int32?
         for p in session.currentRoute.inputs {
-            let nums = (p.channels ?? []).map { $0.channelNumber }.filter { $0 >= 0 && $0 < hardwareChannels }
+            let nums = (p.channels ?? []).map { $0.channelNumber - base }.filter { $0 >= 0 && $0 < hardwareChannels }
             if p.portType == .builtInMic, chMic == nil, let n = nums.first { chMic = Int32(n) }
             if p.portType == .bluetoothHFP, chHfp == nil, let n = nums.first { chHfp = Int32(n) }
         }
@@ -1064,10 +1067,13 @@ final class PhoneModel: ObservableObject {
         let session = AVAudioSession.sharedInstance()
         // Use the route's own channel numbers so a forget/re-pair that swaps
         // the dualRoute pair order cannot route the iPhone mic to the earpiece.
+        var rawNums: [Int] = []
+        for p in session.currentRoute.outputs { rawNums.append(contentsOf: (p.channels ?? []).map { $0.channelNumber }) }
+        let base = rawNums.contains(0) ? 0 : (rawNums.min() == 1 ? 1 : 0)
         var hfp: [Int] = []
         var builtIn: [Int] = []
         for p in session.currentRoute.outputs {
-            let nums = (p.channels ?? []).map { $0.channelNumber }.filter { $0 >= 0 && $0 < channels }
+            let nums = (p.channels ?? []).map { $0.channelNumber - base }.filter { $0 >= 0 && $0 < channels }
             if p.portType == .bluetoothHFP { hfp.append(contentsOf: nums) }
             else if p.portType == .builtInSpeaker || p.portType == .builtInReceiver { builtIn.append(contentsOf: nums) }
         }

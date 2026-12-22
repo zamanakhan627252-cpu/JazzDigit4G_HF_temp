@@ -187,6 +187,19 @@ final class HeadsetLoopback: ObservableObject {
 
     private func inputMap() -> [Int32]? {
         let session = AVAudioSession.sharedInstance()
+        let hw = max(Int(session.maximumInputNumberOfChannels),
+                     Int(session.currentRoute.inputs.compactMap { $0.channels?.count }.max() ?? 0))
+        var raw: [Int] = []
+        for port in session.currentRoute.inputs { raw.append(contentsOf: (port.channels ?? []).map { $0.channelNumber }) }
+        let base = raw.contains(0) ? 0 : (raw.min() == 1 ? 1 : 0)
+        var chMic: Int32?
+        var chHfp: Int32?
+        for port in session.currentRoute.inputs {
+            let nums = (port.channels ?? []).map { $0.channelNumber - base }.filter { $0 >= 0 && (hw == 0 || $0 < hw) }
+            if port.portType == .builtInMic, chMic == nil, let n = nums.first { chMic = Int32(n) }
+            if port.portType == .bluetoothHFP, chHfp == nil, let n = nums.first { chHfp = Int32(n) }
+        }
+        if let mic = chMic, let hfp = chHfp, mic != hfp { return [mic, hfp] }
         var offset = 0
         var mic: Int32?
         var hfp: Int32?
@@ -306,23 +319,41 @@ final class HeadsetLoopback: ObservableObject {
 
     /// Default: speaker(0/1) ← source 1 (headset mic); HFP(2/3) ← source 0
     /// (iPhone mic). Swapped tests the opposite channel order.
+    private func routeChannelIndices(total: Int) -> (hfp: [Int], builtIn: [Int]) {
+        let session = AVAudioSession.sharedInstance()
+        var rawNums: [Int] = []
+        for port in session.currentRoute.outputs { rawNums.append(contentsOf: (port.channels ?? []).map { $0.channelNumber }) }
+        let base = rawNums.contains(0) ? 0 : (rawNums.min() == 1 ? 1 : 0)
+        var hfp: [Int] = []
+        var builtIn: [Int] = []
+        for port in session.currentRoute.outputs {
+            let nums = (port.channels ?? []).map { $0.channelNumber - base }.filter { $0 >= 0 && $0 < total }
+            if port.portType == .bluetoothHFP { hfp.append(contentsOf: nums) }
+            else if port.portType == .builtInSpeaker || port.portType == .builtInReceiver { builtIn.append(contentsOf: nums) }
+        }
+        if hfp.isEmpty || builtIn.isEmpty {
+            hfp = total > 1 ? [0, 1] : (total > 0 ? [0] : [])
+            builtIn = total > 3 ? [2, 3] : (total > 2 ? [2] : [])
+        }
+        return (hfp, builtIn)
+    }
+
     private func applyMap(engine: AVAudioEngine, total: Int) {
         guard let au = engine.outputNode.audioUnit else { return }
         var map = [Int32](repeating: -1, count: total)
-        // Tone-test verified global order: HFP pair 0/1 first, speaker 2/3.
-        // For the isolated channel test, only the selected built-in channel
-        // carries source 1 (the tone); HFP and the other built-in channel are
-        // silenced so the acoustic result is unambiguous.
+        // Channel indices come from the route's own channel numbers so a
+        // forget/re-pair that flips the pair order still maps correctly.
+        let idx = routeChannelIndices(total: total)
         if builtInChannel == 2 || builtInChannel == 3 {
-            if total > 2 { map[2] = builtInChannel == 2 ? 1 : -1 }
-            if total > 3 { map[3] = builtInChannel == 3 ? 1 : -1 }
+            // Channel 2/3 refers to the first/second built-in channel in the
+            // route's own layout (2/3 under the original order, 0/1 if flipped).
+            let sel = idx.builtIn[min(builtInChannel == 2 ? 0 : 1, max(idx.builtIn.count - 1, 0))]
+            for c in idx.builtIn where c < total { map[c] = (c == sel) ? 1 : -1 }
         } else {
             let hfpSource: Int32 = swapped ? 1 : 0
             let speakerSource: Int32 = swapped ? 0 : 1
-            if total > 0 { map[0] = hfpSource }
-            if total > 1 { map[1] = hfpSource }
-            if total > 2 { map[2] = speakerSource }
-            if total > 3 { map[3] = speakerSource }
+            for c in idx.hfp where c < total { map[c] = hfpSource }
+            for c in idx.builtIn where c < total { map[c] = speakerSource }
         }
         func apply(_ scope: AudioUnitScope, _ label: String) -> String {
             var setMap = map
