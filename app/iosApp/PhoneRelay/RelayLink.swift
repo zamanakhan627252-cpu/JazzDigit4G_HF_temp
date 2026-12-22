@@ -1181,7 +1181,7 @@ extension BleLink: CBCentralManagerDelegate {
         let timer = Timer(timeInterval: 20.0, repeats: false) { [weak self] _ in
             guard let self, gen == self.attemptGen, !self.isUp,
                   let p = self.peripheral, p.state == .connected else { return }
-            self.prbleLog("setup.timeout -> reconnect")
+            prbleLog("setup.timeout -> reconnect")
             self.nextGen()
             self.peripheral = nil
             self.rxChar = nil
