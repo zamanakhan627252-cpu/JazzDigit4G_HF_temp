@@ -1310,6 +1310,7 @@ final class PhoneModel: ObservableObject {
 
     private func placeBleCall(_ number: String) {
         hangupGeneration &+= 1
+        RelayLinkManager.shared.cancelPendingHangup()
         self.number = number
         callState = .outgoing(number)
         recents.insert(
@@ -1370,7 +1371,8 @@ final class PhoneModel: ObservableObject {
                   !self.bleCallStateAcked, self.callState.isInCall else { return }
             guard RelayLinkManager.shared.isReady, RelayLinkManager.shared.isAttested else { return }
             self.appendLog("DIAL not acknowledged after 20s -> aborting")
-            _ = RelayLinkManager.shared.hangup()
+            RelayLinkManager.shared.cancelPendingHangup()
+            RelayLinkManager.shared.hangupOnce()
             self.resetCall()
         }
         bleDialAckTimer = timer

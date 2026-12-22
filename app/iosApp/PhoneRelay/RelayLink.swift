@@ -160,6 +160,25 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
         ble.callEndedReconnectKick()
     }
 
+    /// A new outgoing call supersedes any still-retrying HANGUP from the
+    /// previous call; otherwise a late retry could end the new call.
+    func cancelPendingHangup() {
+        hangupUntilEnded = false
+        pendingHangup = false
+        stopHangupRetryTimer()
+    }
+
+    /// Fire-and-forget HANGUP for a dial that never became a call. The Digit's
+    /// callstate stayed idle, so no STATE ENDED will ever confirm a retrying
+    /// HANGUP; the daemon's own retry covers the (unlikely) active case.
+    func hangupOnce() {
+        if ble.sendLine("HANGUP") {
+            prbleLog("hangup sent (dial abort)")
+        } else {
+            prbleLog("hangup abort not sent (link down)")
+        }
+    }
+
     @discardableResult
     func ping() -> Bool { ble.sendLine("PING") }
     @discardableResult
