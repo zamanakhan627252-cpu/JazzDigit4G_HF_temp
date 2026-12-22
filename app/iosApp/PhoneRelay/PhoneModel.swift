@@ -391,6 +391,12 @@ final class PhoneModel: ObservableObject {
     /// Bumped on every end/dial, so a delayed hangup confirmation cannot kill
     /// the call the user started in the meantime.
     private var hangupGeneration = 0
+    /// Outgoing BLE call: set once the Digit sends any STATE for it. If no
+    /// STATE arrives while the link is up and attested, the dial was rejected
+    /// on the SIM side (idle -> idle produces no STATE frame) and the UI must
+    /// not stay stuck on a phantom call.
+    private var bleCallStateAcked = false
+    private var bleDialAckTimer: Timer?
 
     private var lanReconnectTask: Task<Void, Never>?
     private var lanRetryTimer: Timer?
@@ -1320,6 +1326,9 @@ final class PhoneModel: ObservableObject {
         bleLastTapAt = nil
         bleHfpZeroSince = nil
         bleAudioSeenAt = nil
+        bleCallStateAcked = false
+        bleDialAckTimer?.invalidate()
+        bleDialAckTimer = nil
         bleScoMapsApplied = false
         bleVolumeSetForCall = false
         callKitAudioActive = false
@@ -1336,6 +1345,7 @@ final class PhoneModel: ObservableObject {
             resetCall()
             return
         }
+        scheduleBleDialAckCheck(generation: hangupGeneration)
         appendLog("audio starts after DIAL to open SCO")
         configureBleAudio()
         callKit.startOutgoingCall(number: number) { [weak self] uuid in
@@ -1344,6 +1354,27 @@ final class PhoneModel: ObservableObject {
         }
         // Do not fake a connected call. The Digit sends STATE DIALING/ACTIVE;
         // if the BLE link is lost, the reconnect path keeps the UI and retries.
+    }
+
+    /// Abort an outgoing BLE call that never produced any STATE frame while
+    /// the link was up and attested. A rejected dial (e.g. invalid number)
+    /// leaves debug.digit.callstate on idle, so the Digit emits no STATE at
+    /// all; without this the app's SCO-audio heuristic kept a phantom
+    /// "Connected" screen up indefinitely. If the link is down we do nothing:
+    /// the reconnect path delivers the Digit's current state on attestation.
+    private func scheduleBleDialAckCheck(generation: Int) {
+        bleDialAckTimer?.invalidate()
+        let timer = Timer(timeInterval: 20.0, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            guard self.bleActive, self.hangupGeneration == generation,
+                  !self.bleCallStateAcked, self.callState.isInCall else { return }
+            guard RelayLinkManager.shared.isReady, RelayLinkManager.shared.isAttested else { return }
+            self.appendLog("DIAL not acknowledged after 20s -> aborting")
+            _ = RelayLinkManager.shared.hangup()
+            self.resetCall()
+        }
+        bleDialAckTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     private func handleBleIncoming(_ number: String) {
@@ -1412,6 +1443,11 @@ final class PhoneModel: ObservableObject {
 
     private func handleBleState(_ state: String) {
         guard bleActive else { return }
+        if state == "ACTIVE" || state == "DIALING" || state == "HELD" || state == "ENDED" {
+            bleCallStateAcked = true
+            bleDialAckTimer?.invalidate()
+            bleDialAckTimer = nil
+        }
         let number = bleCallNumber ?? callState.number ?? "Unknown"
         switch state {
         case "ACTIVE":
@@ -1892,6 +1928,9 @@ final class PhoneModel: ObservableObject {
         number = ""
         pendingIncomingNumber = nil
         callStartedAt = nil
+        bleCallStateAcked = false
+        bleDialAckTimer?.invalidate()
+        bleDialAckTimer = nil
         lanPollTimer?.invalidate()
         lanPollTimer = nil
         bleReconnectTimer?.invalidate()
