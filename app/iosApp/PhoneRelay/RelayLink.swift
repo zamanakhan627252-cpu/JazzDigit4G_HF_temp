@@ -461,6 +461,7 @@ final class BleLink: NSObject {
     private var connectTimeoutTimer: Timer?
     private var connectStartedAt: Date?
     private var fastAttachTimer: Timer?
+    private static let connectTimeout: TimeInterval = 20.0
     private var forceResubscribe = false
     private var lastRxAt = Date.distantPast
     /// Bumped for every new connection attempt / connection state change. All
@@ -700,6 +701,14 @@ final class BleLink: NSObject {
             if Date().timeIntervalSince(lastRxAt) > 15 { recoverStaleLink() }
             return
         }
+        // Do not cancel a fresh pending connect just because SwiftUI/AppDelegate
+        // calls start() twice during launch: that used to invalidate the connect
+        // watchdog before it could fire. Older stuck attempts are still reset.
+        if let p = peripheral, p.state == .connecting,
+           let started = connectStartedAt,
+           Date().timeIntervalSince(started) < BleLink.connectTimeout {
+            return
+        }
         nextGen()
         connectTimeoutTimer?.invalidate(); connectTimeoutTimer = nil
         connectStartedAt = nil
@@ -744,7 +753,12 @@ final class BleLink: NSObject {
     func start() {
         prbleLog("ble.start existing=\(central == nil ? "no" : "yes")")
         guard central == nil else {
-            if central?.state == .poweredOn, !isUp { appActivated() }
+            if central?.state == .poweredOn, !isUp {
+                if let p = peripheral, p.state == .connecting,
+                   let started = connectStartedAt,
+                   Date().timeIntervalSince(started) < BleLink.connectTimeout { return }
+                appActivated()
+            }
             return
         }
         // Enable Core Bluetooth state restoration so iOS can relaunch the app
@@ -788,7 +802,7 @@ final class BleLink: NSObject {
             // overnight with no further logs/callbacks.
             if let p = self.peripheral, p.state == .connecting {
                 if let started = self.connectStartedAt,
-                   Date().timeIntervalSince(started) > 10 {
+                   Date().timeIntervalSince(started) > BleLink.connectTimeout {
                     self.connectAttemptTimedOut(gen: self.attemptGen)
                 }
                 return
@@ -983,7 +997,7 @@ final class BleLink: NSObject {
         // A pending CoreBluetooth connect produces no callback if iOS or the
         // shared-link state drops it. Arm a bounded watchdog; without one the
         // app stayed at "connect.begin" forever (observed overnight 05:12).
-        let timer = Timer(timeInterval: 10.0, repeats: false) { [weak self] _ in
+        let timer = Timer(timeInterval: BleLink.connectTimeout, repeats: false) { [weak self] _ in
             self?.connectAttemptTimedOut(gen: gen)
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -1178,7 +1192,7 @@ extension BleLink: CBCentralManagerDelegate {
         peripheral.discoverServices([BleLink.serviceUUID])
         // Also bound service/characteristic discovery: a connected handle with
         // no GATT session used to sit silently as well.
-        let timer = Timer(timeInterval: 20.0, repeats: false) { [weak self] _ in
+        let timer = Timer(timeInterval: 30.0, repeats: false) { [weak self] _ in
             guard let self, gen == self.attemptGen, !self.isUp,
                   let p = self.peripheral, p.state == .connected else { return }
             prbleLog("setup.timeout -> reconnect")
