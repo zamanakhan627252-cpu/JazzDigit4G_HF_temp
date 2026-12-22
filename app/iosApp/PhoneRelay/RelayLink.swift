@@ -462,6 +462,7 @@ final class BleLink: NSObject {
     private var connectStartedAt: Date?
     private var fastAttachTimer: Timer?
     private static let connectTimeout: TimeInterval = 20.0
+    private static let classicConnectTimeout: TimeInterval = 4.0
     private var forceResubscribe = false
     private var lastRxAt = Date.distantPast
     /// Bumped for every new connection attempt / connection state change. All
@@ -801,8 +802,9 @@ final class BleLink: NSObject {
             // shared link). Without this check the old app could stay wedged
             // overnight with no further logs/callbacks.
             if let p = self.peripheral, p.state == .connecting {
+                let limit = self.preferClassic ? BleLink.classicConnectTimeout : BleLink.connectTimeout
                 if let started = self.connectStartedAt,
-                   Date().timeIntervalSince(started) > BleLink.connectTimeout {
+                   Date().timeIntervalSince(started) > limit {
                     self.connectAttemptTimedOut(gen: self.attemptGen)
                 }
                 return
@@ -930,9 +932,12 @@ final class BleLink: NSObject {
             return false
         }
         if let current = peripheral, current === p {
-            // Already tracking this handle: a pending connection is left alone
-            // (re-calling central.connect/arming timeouts here caused a storm).
-            if p.state == .connected && (rxChar == nil || txChar == nil) {
+            // Only treat the shared link as attached when CoreBluetooth really
+            // reports this handle connected. Returning true for a stale
+            // .connecting handle made connectAttemptTimedOut return silently
+            // forever (and blocked reconnect after a call ended).
+            guard p.state == .connected else { return false }
+            if rxChar == nil || txChar == nil {
                 p.discoverServices([BleLink.serviceUUID])
             }
             return true
@@ -997,7 +1002,11 @@ final class BleLink: NSObject {
         // A pending CoreBluetooth connect produces no callback if iOS or the
         // shared-link state drops it. Arm a bounded watchdog; without one the
         // app stayed at "connect.begin" forever (observed overnight 05:12).
-        let timer = Timer(timeInterval: BleLink.connectTimeout, repeats: false) { [weak self] _ in
+        // A Classic/CATT attempt gets a much shorter timeout: iOS can sit on
+        // an LE-first pending connect, while cancelling + re-issuing the known
+        // peripheral opens CATT over the active HFP ACL in ~1 s.
+        let timeout = preferClassic ? BleLink.classicConnectTimeout : BleLink.connectTimeout
+        let timer = Timer(timeInterval: timeout, repeats: false) { [weak self] _ in
             self?.connectAttemptTimedOut(gen: gen)
         }
         RunLoop.main.add(timer, forMode: .common)
