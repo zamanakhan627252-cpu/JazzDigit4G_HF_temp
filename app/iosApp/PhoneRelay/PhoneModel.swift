@@ -1304,7 +1304,6 @@ final class PhoneModel: ObservableObject {
 
     private func placeBleCall(_ number: String) {
         hangupGeneration &+= 1
-        RelayLinkManager.shared.prepareForNewCall()
         self.number = number
         callState = .outgoing(number)
         recents.insert(
@@ -1331,7 +1330,12 @@ final class PhoneModel: ObservableObject {
         appendLog("dial \(number) over Bluetooth")
         let sent = RelayLinkManager.shared.dial(number)
         appendLog("DIAL sent=\(sent) ready=\(RelayLinkManager.shared.isReady)")
-        RelayLinkManager.shared.setCallActive(true)
+        guard sent else {
+            appendLog("DIAL failed: Bluetooth link is not ready")
+            lastError = "Bluetooth link is not connected. Try again."
+            resetCall()
+            return
+        }
         appendLog("audio starts after DIAL to open SCO")
         configureBleAudio()
         callKit.startOutgoingCall(number: number) { [weak self] uuid in
@@ -1357,7 +1361,6 @@ final class PhoneModel: ObservableObject {
         isSpeaker = false
         bleCallNumber = number
         callState = .incoming(number)
-        RelayLinkManager.shared.setCallActive(true)
         pendingIncomingNumber = number
         lanRingStartedAt = Date()
         usingCallKit = true
@@ -1905,17 +1908,28 @@ final class PhoneModel: ObservableObject {
         lan.systemOwnsAudioRoute = false
         lanActive = false
         lan.stopAudio()
+        let hadCallKitAudio = callKitAudioActive
         callKitAudioActive = false
         pendingCallKitConnected = false
-        let endedBleCall = bleActive
         bleActive = false
-        if endedBleCall { RelayLinkManager.shared.setCallActive(false) }
         bleCallNumber = nil
         bleAudioRecoveries = 0
         bleLastRecoveryAt = nil
         bleLastTapAt = nil
         bleHfpZeroSince = nil
         stopBleEngine()
+        if RelayLinkMode.current == .bluetooth {
+            if hadCallKitAudio {
+                // Wait for CallKit's didDeactivateAudio callback (SCO down) or
+                // a short fallback if the system never sends it.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                    guard let self, !self.bleActive, self.callState == .idle else { return }
+                    RelayLinkManager.shared.callEndedAndAudioStopped()
+                }
+            } else {
+                RelayLinkManager.shared.callEndedAndAudioStopped()
+            }
+        }
         // Do not let the next STATE poll re-adopt the call that just closed.
         lanIgnoreAdoptUntil = Date().addingTimeInterval(6)
         lan.resetCallState()
@@ -2352,6 +2366,9 @@ extension PhoneModel: CallKitManagerDelegate {
         callKitAudioActive = false
         pendingCallKitConnected = false
         if lanActive { lan.stopAudio() }
+        if RelayLinkMode.current == .bluetooth && !bleActive && callState == .idle {
+            RelayLinkManager.shared.callEndedAndAudioStopped()
+        }
     }
 
     func callKitDidFail(_ message: String) {

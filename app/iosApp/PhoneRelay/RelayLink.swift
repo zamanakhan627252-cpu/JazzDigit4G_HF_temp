@@ -111,18 +111,18 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
     /// must not be dropped while the link is momentarily down, or the call can
     /// outlive the UI (observed: HANGUP lost during a mid-call BLE blip).
     @Published private(set) var isAttested = false
-
-    private var callActive = false
     private var pendingHangup = false
     private var hangupUntilEnded = false
     private var hangupRetryTimer: Timer?
     private var hangupDeadline = Date.distantPast
     private var hangupLogTick = 0
+    private var pendingAnswer = false
+    private var pendingHfSco = false
+    private var pendingDtmf = ""
 
     private override init() {
         super.init()
         ble.delegate = self
-        ble.hasPendingHangup = { [weak self] in self?.hangupUntilEnded ?? false }
     }
 
     func start() {
@@ -145,35 +145,30 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
         hangupRetryTimer = nil
         pendingHangup = false
         hangupUntilEnded = false
-        callActive = false
+        pendingAnswer = false
+        pendingHfSco = false
+        pendingDtmf = ""
         ble.stop()
         isReady = false
     }
 
-    /// Tell the link layer whether a relay call is active. While a call is
-    /// active the link fails over to GATT over the Classic HFP ACL (CATT) if
-    /// the LE link is dropped by 2.4 GHz coexistence during SCO.
-    func setCallActive(_ active: Bool) {
-        callActive = active
-        prbleLog("manager.callActive=\(active)")
-        ble.setCallActive(active)
-    }
-
-    /// Clear any queued command from a previous call before dialing.
-    func prepareForNewCall() {
-        hangupRetryTimer?.invalidate()
-        hangupRetryTimer = nil
-        pendingHangup = false
-        hangupUntilEnded = false
-        callActive = false
-        ble.setCallActive(false)
-        prbleLog("manager.prepareNewCall")
+    /// Called by PhoneModel after CallKit/audio/SCO teardown. Gives the link
+    /// layer a post-call chance to reissue a connect that stalled while SCO was
+    /// active. HANGUP is already queued/retrying independently.
+    func callEndedAndAudioStopped() {
+        prbleLog("manager.callEndedAndAudioStopped ready=\(isReady)")
+        ble.callEndedReconnectKick()
     }
 
     @discardableResult
     func ping() -> Bool { ble.sendLine("PING") }
     @discardableResult
-    func answer() -> Bool { ble.sendLine("ANSWER") }
+    func answer() -> Bool {
+        if ble.sendLine("ANSWER") { return true }
+        pendingAnswer = true
+        prbleLog("answer queued (link down)")
+        return true
+    }
     @discardableResult
     func hangup() -> Bool {
         // Never gate this on attestation: the Digit accepts control frames on
@@ -190,8 +185,6 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
         } else {
             prbleLog("hangup queued (link down)")
         }
-        callActive = false
-        ble.setCallActive(false)
         startHangupRetryTimer()
         return true
     }
@@ -201,7 +194,12 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
         return ble.sendLine("DIAL \(data)")
     }
     @discardableResult
-    func dtmf(_ digit: Character) -> Bool { ble.sendLine("DTMF \(digit)") }
+    func dtmf(_ digit: Character) -> Bool {
+        if ble.sendLine("DTMF \(digit)") { return true }
+        if pendingDtmf.count < 32 { pendingDtmf.append(digit) }
+        prbleLog("dtmf queued \(digit) (link down)")
+        return true
+    }
     @discardableResult
     func setKeptAlive(_ on: Bool) -> Bool { ble.sendLine(on ? "HFKEEP 1" : "HFKEEP 0") }
 
@@ -209,7 +207,55 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
     /// open SCO from the dualRoute audio session; the HF request at the
     /// moment the app's route is ready is what makes the modem audio flow.
     @discardableResult
-    func hfSco() -> Bool { ble.sendLine("HFSCO") }
+    func hfSco() -> Bool {
+        if ble.sendLine("HFSCO") { return true }
+        pendingHfSco = true
+        prbleLog("HFSCO queued (link down)")
+        return true
+    }
+
+    private func startHangupRetryTimer() {
+        guard hangupRetryTimer == nil else { return }
+        let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            guard self.hangupUntilEnded else {
+                self.stopHangupRetryTimer()
+                return
+            }
+            if Date() >= self.hangupDeadline {
+                if !self.isReady {
+                    self.hangupDeadline = Date().addingTimeInterval(180)
+                    prbleLog("hangup still pending (link down)")
+                    return
+                }
+                prbleLog("hangup retry timeout")
+                self.hangupUntilEnded = false
+                self.pendingHangup = false
+                self.stopHangupRetryTimer()
+                return
+            }
+            if self.ble.sendLine("HANGUP") {
+                if self.pendingHangup {
+                    self.pendingHangup = false
+                    prbleLog("queued HANGUP sent")
+                } else {
+                    prbleLog("hangup retry sent")
+                }
+            } else {
+                self.hangupLogTick += 1
+                if self.hangupLogTick == 1 || self.hangupLogTick % 10 == 0 {
+                    prbleLog("hangup retry queued (link down)")
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        hangupRetryTimer = timer
+    }
+
+    private func stopHangupRetryTimer() {
+        hangupRetryTimer?.invalidate()
+        hangupRetryTimer = nil
+    }
 
     /// Begin the mutual attestation: a random nonce, base64-encoded.
     func beginAttestation() {
@@ -285,50 +331,6 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
         delegate?.relayLink(self, attestation: fields)
     }
 
-    private func startHangupRetryTimer() {
-        guard hangupRetryTimer == nil else { return }
-        let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            guard self.hangupUntilEnded else {
-                self.stopHangupRetryTimer()
-                return
-            }
-            if Date() >= self.hangupDeadline {
-                if !self.isReady {
-                    // Never drop a queued HANGUP while the link was unavailable.
-                    self.hangupDeadline = Date().addingTimeInterval(180)
-                    prbleLog("hangup still pending (link down)")
-                    return
-                }
-                prbleLog("hangup retry timeout")
-                self.stopHangupRetryTimer()
-                self.hangupUntilEnded = false
-                self.pendingHangup = false
-                return
-            }
-            if self.ble.sendLine("HANGUP") {
-                if self.pendingHangup {
-                    self.pendingHangup = false
-                    prbleLog("queued HANGUP sent")
-                } else {
-                    prbleLog("hangup retry sent")
-                }
-            } else {
-                self.hangupLogTick += 1
-                if self.hangupLogTick == 1 || self.hangupLogTick % 10 == 0 {
-                    prbleLog("hangup retry queued (link down)")
-                }
-            }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        hangupRetryTimer = timer
-    }
-
-    private func stopHangupRetryTimer() {
-        hangupRetryTimer?.invalidate()
-        hangupRetryTimer = nil
-    }
-
     private func flushPending() {
         guard isReady else { return }
         if pendingHangup {
@@ -337,6 +339,20 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
                 prbleLog("queued HANGUP sent after link ready")
                 startHangupRetryTimer()
             }
+        }
+        if pendingAnswer {
+            pendingAnswer = false
+            if ble.sendLine("ANSWER") { prbleLog("queued ANSWER sent") }
+        }
+        if pendingHfSco {
+            pendingHfSco = false
+            if ble.sendLine("HFSCO") { prbleLog("queued HFSCO sent") }
+        }
+        if !pendingDtmf.isEmpty {
+            let digits = pendingDtmf
+            pendingDtmf = ""
+            for d in digits { _ = ble.sendLine("DTMF \(d)") }
+            prbleLog("queued DTMF sent \(digits)")
         }
     }
 
@@ -371,8 +387,6 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
                 hangupUntilEnded = false
                 pendingHangup = false
                 stopHangupRetryTimer()
-                callActive = false
-                ble.setCallActive(false)
             }
         }
         if line == "PING" {
@@ -434,26 +448,15 @@ final class BleLink: NSObject {
     private var attemptGen = 0
     private var connectTimeouts = 0
     private var connectFailures = 0
+    private var connectStartedAt: Date?
+    private var writeWatchdogTimer: Timer?
+    private static let connectTimeout: TimeInterval = 20.0
+    private static let setupTimeout: TimeInterval = 30.0
 
-    /// Call-aware transport failover. While a call is active the SCO link
-    /// occupies the 2.4 GHz radio and iOS drops the LE GATT connection. The
-    /// Digit keeps its Classic HFP ACL up during the call, so iOS can carry
-    /// GATT over BR/EDR (CATT) on that same ACL. The first connect request
-    /// usually sits in LE; cancelling and re-issuing it opens Classic GATT in
-    /// about a second, so attempts use a short backoff instead of a tight loop.
-    private var callActive = false
-    private var preferClassic = false
-    private var classicAttemptTimer: Timer?
-    private var classicWatchdogTimer: Timer?
-    private var returnToLETimer: Timer?
-    private var classicAttemptStartedAt: Date?
-    private var classicAttempts = 0
-    private var normalWatchdogTimer: Timer?
-    private static let classicConnectTimeout: TimeInterval = 15.0
-    private static let classicSetupTimeout: TimeInterval = 15.0
-    private static let normalConnectTimeout: TimeInterval = 15.0
-    private static let normalSetupTimeout: TimeInterval = 30.0
-    var hasPendingHangup: (() -> Bool)?
+    private enum WatchdogPhase {
+        case connecting
+        case setup
+    }
 
     @discardableResult
     private func nextGen() -> Int {
@@ -461,314 +464,94 @@ final class BleLink: NSObject {
         return attemptGen
     }
 
-    // MARK: call-aware Classic GATT (CATT) failover
-
-    func setCallActive(_ active: Bool) {
-        let wasActive = callActive
-        callActive = active
-        prbleLog("link.callActive=\(active) preferClassic=\(preferClassic) isUp=\(isUp)")
-        if active {
-            returnToLETimer?.invalidate()
-            returnToLETimer = nil
-            if preferClassic {
-                if !isUp && peripheral == nil && classicAttemptTimer == nil {
-                    scheduleClassicAttempt(after: 0.35)
-                }
-            } else if !isUp {
-                startClassicFailover("callActive.notUp")
-            }
-        } else if preferClassic && wasActive {
-            if isUp {
-                // Give the queued HANGUP time to drain before returning to LE.
-                scheduleReturnToLE(reason: "callEnded", delay: 3.0)
-            } else {
-                // Call ended while the Classic attempt was still sitting in
-                // LE. Cancelling and re-issuing it opens Classic GATT at once
-                // so a queued HANGUP is delivered without waiting out LE.
-                prbleLog("classic.reissue after callEnded")
-                classicAttemptTimer?.invalidate()
-                classicAttemptTimer = nil
-                classicWatchdogTimer?.invalidate()
-                classicWatchdogTimer = nil
-                classicAttemptStartedAt = nil
-                classicAttempts = 0
-                if let p = peripheral {
-                    peripheral = nil
-                    rxChar = nil
-                    txChar = nil
-                    central?.cancelPeripheralConnection(p)
-                }
-                scheduleClassicAttempt(after: 0.35)
-            }
+    /// Called after CallKit/audio/SCO teardown. If a connect was left pending
+    /// while SCO was active, cancel and reissue it once now that the radio is
+    /// free. Repeated kicks are harmless: a fresh attempt (<1.5s old) is left
+    /// alone so we do not trip LeConnectionDenyList.
+    func callEndedReconnectKick() {
+        guard central != nil, central?.state == .poweredOn else { return }
+        if isUp {
+            prbleLog("callEndedKick link up")
+            return
         }
-    }
-
-    private func startClassicFailover(_ reason: String) {
-        guard callActive else { return }
-        let wasUp = isUp
-        if preferClassic {
-            prbleLog("classic.failover.retry reason=\(reason)")
-        } else {
-            prbleLog("classic.failover.begin reason=\(reason)")
-        }
-        preferClassic = true
-        classicAttempts = 0
-        returnToLETimer?.invalidate()
-        returnToLETimer = nil
-        classicAttemptTimer?.invalidate()
-        classicAttemptTimer = nil
-        classicWatchdogTimer?.invalidate()
-        classicWatchdogTimer = nil
-        classicAttemptStartedAt = nil
-        notifyRetryTimer?.invalidate()
-        notifyRetryTimer = nil
-        stopFastAttach()
-        central?.stopScan()
-        nextGen()
-        if let p = peripheral {
+        if let p = peripheral, p.state == .connecting {
+            if let started = connectStartedAt,
+               Date().timeIntervalSince(started) < 1.5 {
+                prbleLog("callEndedKick connect already fresh")
+                return
+            }
+            prbleLog("callEndedKick reissue pending connect")
+            nextGen()
+            connectTimeoutTimer?.invalidate()
+            connectTimeoutTimer = nil
+            connectStartedAt = nil
+            stopFastAttach()
             peripheral = nil
             rxChar = nil
             txChar = nil
-            writing = false
-            txQueue.removeAll()
-            rxBuffer.removeAll()
-            if wasUp { delegate?.bleLink(self, ready: false) }
             central?.cancelPeripheralConnection(p)
-        }
-        scheduleClassicAttempt(after: 0.35)
-    }
-
-    private func scheduleClassicAttempt(after delay: TimeInterval) {
-        guard preferClassic, !isUp else { return }
-        classicAttemptTimer?.invalidate()
-        let gen = nextGen()
-        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
-            guard let self, gen == self.attemptGen,
-                  self.preferClassic, !self.isUp else { return }
-            self.classicAttemptTimer = nil
-            self.beginClassicAttempt()
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        classicAttemptTimer = timer
-    }
-
-    private func nextClassicTimeout() -> TimeInterval {
-        if !callActive { return 5.0 }
-        switch classicAttempts {
-        case 0: return 5.0
-        case 1: return 10.0
-        default: return BleLink.classicConnectTimeout
-        }
-    }
-
-    private func beginClassicAttempt() {
-        guard preferClassic, !isUp else { return }
-        guard let central, central.state == .poweredOn else { return }
-        if let p = peripheral {
-            if classicAttemptStartedAt == nil { classicAttemptStartedAt = Date() }
-            switch p.state {
-            case .connecting:
-                armClassicWatchdog(gen: attemptGen, after: nextClassicTimeout())
-                return
-            case .connected:
-                if rxChar == nil || txChar == nil { p.discoverServices([BleLink.serviceUUID]) }
-                armClassicWatchdog(gen: attemptGen, after: BleLink.classicSetupTimeout)
-                return
-            default:
-                peripheral = nil
-                rxChar = nil
-                txChar = nil
-            }
-        }
-        guard let idStr = UserDefaults.standard.string(forKey: BleLink.knownPeripheralKey),
-              let id = UUID(uuidString: idStr),
-              let p = central.retrievePeripherals(withIdentifiers: [id]).first else {
-            prbleLog("classic.noKnown")
-            if callActive {
-                scheduleClassicAttempt(after: 1.0)
-            } else {
-                fallbackToLE(reason: "classicNoKnown")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self, !self.isUp else { return }
+                self.reconnect()
             }
             return
         }
-        classicAttemptStartedAt = Date()
-        let gen = nextGen()
-        peripheral = p
-        p.delegate = self
-        rxChar = nil
-        txChar = nil
-        if p.state == .connected {
-            prbleLog("classic.attached id=\(p.identifier.uuidString)")
-            p.discoverServices([BleLink.serviceUUID])
-            armClassicWatchdog(gen: gen, after: BleLink.classicSetupTimeout)
-        } else {
-            let timeout = nextClassicTimeout()
-            classicAttempts += 1
-            prbleLog("classic.connect.begin id=\(p.identifier.uuidString) attempt=\(classicAttempts) timeout=\(Int(timeout))s")
-            central.connect(p, options: nil)
-            armClassicWatchdog(gen: gen, after: timeout)
-        }
-    }
-
-    private func armClassicWatchdog(gen: Int, after seconds: TimeInterval) {
-        classicWatchdogTimer?.invalidate()
-        let timer = Timer(timeInterval: seconds, repeats: false) { [weak self] _ in
-            self?.classicAttemptTimedOut(gen: gen)
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        classicWatchdogTimer = timer
-    }
-
-    private func classicAttemptTimedOut(gen: Int) {
-        guard gen == attemptGen else { return }
-        classicWatchdogTimer = nil
-        guard preferClassic, !isUp else { return }
-        let retry = callActive ||
-            ((hasPendingHangup?() ?? false) && classicAttempts < 2)
-        if retry {
-            prbleLog("classic.timeout -> retry")
-            if let p = peripheral {
-                peripheral = nil
-                rxChar = nil
-                txChar = nil
-                central?.cancelPeripheralConnection(p)
+        if let p = peripheral, p.state == .connected {
+            prbleLog("callEndedKick connected not ready")
+            if rxChar == nil || txChar == nil { p.discoverServices([BleLink.serviceUUID]) }
+            if connectTimeoutTimer == nil {
+                armConnectWatchdog(gen: attemptGen, after: BleLink.setupTimeout, phase: .setup)
             }
-            classicAttemptStartedAt = nil
-            scheduleClassicAttempt(after: 0.5)
-        } else {
-            prbleLog("classic.timeout after callEnded -> fallback LE")
-            fallbackToLE(reason: "classicTimeout")
+            return
         }
+        prbleLog("callEndedKick reconnect")
+        reconnect()
     }
 
-    private func armNormalWatchdog(gen: Int, after seconds: TimeInterval, setup: Bool) {
-        normalWatchdogTimer?.invalidate()
+    private func armConnectWatchdog(gen: Int, after seconds: TimeInterval, phase: WatchdogPhase) {
+        connectTimeoutTimer?.invalidate()
         let timer = Timer(timeInterval: seconds, repeats: false) { [weak self] _ in
-            self?.normalAttemptTimedOut(gen: gen, setup: setup)
+            self?.connectWatchdogFired(gen: gen, phase: phase)
         }
         RunLoop.main.add(timer, forMode: .common)
-        normalWatchdogTimer = timer
+        connectTimeoutTimer = timer
     }
 
-    private func normalAttemptTimedOut(gen: Int, setup: Bool) {
+    private func cancelConnectWatchdog() {
+        connectTimeoutTimer?.invalidate()
+        connectTimeoutTimer = nil
+        connectStartedAt = nil
+    }
+
+    private func connectWatchdogFired(gen: Int, phase: WatchdogPhase) {
         guard gen == attemptGen else { return }
-        normalWatchdogTimer = nil
-        guard !preferClassic, !isUp, let p = peripheral else { return }
-        if setup {
-            guard p.state == .connected else { return }
-            prbleLog("setup.timeout -> reconnect")
-        } else {
+        connectTimeoutTimer = nil
+        guard !isUp else { return }
+        guard let p = peripheral else { return }
+        switch phase {
+        case .connecting:
             guard p.state == .connecting else { return }
+            // If the system-level link actually came up through another app,
+            // attach instead of cancelling.
             if attachToConnected() { return }
-            connectTimeouts += 1
-            prbleLog("connect.timeout n=\(connectTimeouts) -> retry")
+            prbleLog("connect.timeout -> retry")
+        case .setup:
+            guard p.state == .connected else { return }
+            prbleLog("setup.timeout -> retry")
         }
         nextGen()
+        connectStartedAt = nil
+        stopFastAttach()
         peripheral = nil
         rxChar = nil
         txChar = nil
         writing = false
         txQueue.removeAll()
         rxBuffer.removeAll()
-        stopFastAttach()
         central?.cancelPeripheralConnection(p)
-        let delay = setup ? 1.0 : min(pow(2.0, Double(max(0, connectTimeouts - 1))), 15.0)
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             guard let self, !self.isUp else { return }
             self.reconnect()
-        }
-    }
-
-    private func fallbackToLE(reason: String) {
-        guard preferClassic else { return }
-        prbleLog("classic.fallback.le reason=\(reason)")
-        preferClassic = false
-        classicAttempts = 0
-        classicAttemptTimer?.invalidate()
-        classicAttemptTimer = nil
-        classicWatchdogTimer?.invalidate()
-        classicWatchdogTimer = nil
-        returnToLETimer?.invalidate()
-        returnToLETimer = nil
-        classicAttemptStartedAt = nil
-        nextGen()
-        if let p = peripheral {
-            peripheral = nil
-            rxChar = nil
-            txChar = nil
-            writing = false
-            txQueue.removeAll()
-            rxBuffer.removeAll()
-            central?.cancelPeripheralConnection(p)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                guard let self, !self.callActive, !self.preferClassic else { return }
-                self.reconnect()
-            }
-        } else {
-            reconnect()
-        }
-    }
-
-    private func scheduleReturnToLE(reason: String, delay: TimeInterval) {
-        guard !callActive, preferClassic, isUp else { return }
-        returnToLETimer?.invalidate()
-        let gen = nextGen()
-        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
-            guard let self, gen == self.attemptGen,
-                  !self.callActive, self.preferClassic else { return }
-            self.returnToLETimer = nil
-            if self.writing || !self.txQueue.isEmpty {
-                self.scheduleReturnToLE(reason: "drain", delay: 1.0)
-                return
-            }
-            self.classicAttemptTimer?.invalidate()
-            self.classicAttemptTimer = nil
-            self.classicWatchdogTimer?.invalidate()
-            self.classicWatchdogTimer = nil
-            self.classicAttemptStartedAt = nil
-            self.classicAttempts = 0
-            self.normalWatchdogTimer?.invalidate()
-            self.normalWatchdogTimer = nil
-            self.notifyRetryTimer?.invalidate()
-            self.notifyRetryTimer = nil
-            self.stopFastAttach()
-            self.central?.stopScan()
-            let wasUp = self.isUp
-            self.preferClassic = false
-            self.nextGen()
-            prbleLog("classic.return.le reason=\(reason)")
-            if let p = self.peripheral {
-                self.peripheral = nil
-                self.rxChar = nil
-                self.txChar = nil
-                self.writing = false
-                self.txQueue.removeAll()
-                self.rxBuffer.removeAll()
-                if wasUp { self.delegate?.bleLink(self, ready: false) }
-                self.central?.cancelPeripheralConnection(p)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                    guard let self, !self.callActive, !self.preferClassic else { return }
-                    self.reconnect()
-                }
-            } else {
-                self.reconnect()
-            }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        returnToLETimer = timer
-    }
-
-    private func linkDidBecomeReady() {
-        normalWatchdogTimer?.invalidate()
-        normalWatchdogTimer = nil
-        if preferClassic {
-            classicWatchdogTimer?.invalidate()
-            classicWatchdogTimer = nil
-            classicAttemptStartedAt = nil
-            classicAttempts = 0
-        }
-        if !callActive && preferClassic && returnToLETimer == nil {
-            scheduleReturnToLE(reason: "callEndedReady", delay: 3.0)
         }
     }
 
@@ -793,9 +576,6 @@ final class BleLink: NSObject {
         guard central != nil else { start(); return }
         guard central?.state == .poweredOn else { return }
         if isUp {
-            if !callActive && preferClassic && returnToLETimer == nil {
-                scheduleReturnToLE(reason: "foreground", delay: 1.0)
-            }
             // Foreground return after a long suspension: the Digit's idle
             // watchdog may have cleared its attested flag while the physical
             // link stayed up. Re-attest immediately instead of waiting up to
@@ -803,39 +583,9 @@ final class BleLink: NSObject {
             if Date().timeIntervalSince(lastRxAt) > 15 { recoverStaleLink() }
             return
         }
-        if preferClassic {
-            // Never drop an in-flight CATT attempt or a pending queued HANGUP
-            // merely because the app came to the foreground.
-            let recent = classicAttemptTimer != nil ||
-                Date().timeIntervalSince(classicAttemptStartedAt ?? Date.distantPast)
-                < BleLink.classicConnectTimeout
-            if recent, let p = peripheral, p.state == .connecting || p.state == .connected {
-                return
-            }
-            if recent && classicAttemptTimer != nil {
-                return
-            }
-            if !callActive {
-                fallbackToLE(reason: "foreground")
-                return
-            }
-            // Active call with a stale/expired classic attempt: reset and
-            // reissue a single clean Classic connect through reconnect().
-            classicAttemptTimer?.invalidate()
-            classicAttemptTimer = nil
-            classicWatchdogTimer?.invalidate()
-            classicWatchdogTimer = nil
-            classicAttemptStartedAt = nil
-            if let p = peripheral {
-                peripheral = nil
-                rxChar = nil
-                txChar = nil
-                central?.cancelPeripheralConnection(p)
-            }
-        }
         nextGen()
         connectTimeoutTimer?.invalidate(); connectTimeoutTimer = nil
-        normalWatchdogTimer?.invalidate(); normalWatchdogTimer = nil
+        connectStartedAt = nil
         stopFastAttach()
         central?.stopScan()
         if let p = peripheral, p.state != .connected {
@@ -848,15 +598,6 @@ final class BleLink: NSObject {
     }
 
     private func recoverStaleLink() {
-        if callActive && !preferClassic {
-            prbleLog("link.stale during call -> classic failover")
-            startClassicFailover("staleDuringCall")
-            return
-        }
-        if preferClassic && !callActive && !isUp {
-            fallbackToLE(reason: "stale")
-            return
-        }
         prbleLog("link.stale -> reattest")
         lastRxAt = Date()
         guard let p = peripheral, p.state == .connected, let tx = txChar else {
@@ -888,31 +629,6 @@ final class BleLink: NSObject {
         )
         heartbeat = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in
             guard let self else { return }
-            if self.preferClassic {
-                if self.isUp {
-                    if !self.callActive && self.returnToLETimer == nil {
-                        self.scheduleReturnToLE(reason: "heartbeat", delay: 1.0)
-                    }
-                    if Date().timeIntervalSince(self.lastRxAt) > 15 {
-                        self.recoverStaleLink()
-                    } else {
-                        _ = self.sendLine("PING")
-                    }
-                } else if self.callActive {
-                    if self.peripheral == nil && self.classicAttemptTimer == nil {
-                        self.scheduleClassicAttempt(after: 0.35)
-                    }
-                } else {
-                    if self.classicAttemptTimer != nil { return }
-                    let recent = Date().timeIntervalSince(self.classicAttemptStartedAt ?? Date.distantPast)
-                        < BleLink.classicConnectTimeout
-                    if recent, let p = self.peripheral, p.state == .connecting || p.state == .connected {
-                        return
-                    }
-                    self.fallbackToLE(reason: "heartbeat")
-                }
-                return
-            }
             if self.isUp {
                 // The Digit sends PING every ~8 s. If nothing arrived for 15 s
                 // the physical link may still be up while the daemon dropped
@@ -945,14 +661,8 @@ final class BleLink: NSObject {
         notifyRetryTimer?.invalidate(); notifyRetryTimer = nil
         connectTimeoutTimer?.invalidate(); connectTimeoutTimer = nil
         fastAttachTimer?.invalidate(); fastAttachTimer = nil
-        classicAttemptTimer?.invalidate(); classicAttemptTimer = nil
-        classicWatchdogTimer?.invalidate(); classicWatchdogTimer = nil
-        normalWatchdogTimer?.invalidate(); normalWatchdogTimer = nil
-        returnToLETimer?.invalidate(); returnToLETimer = nil
-        callActive = false
-        preferClassic = false
-        classicAttemptStartedAt = nil
-        classicAttempts = 0
+        writeWatchdogTimer?.invalidate(); writeWatchdogTimer = nil
+        connectStartedAt = nil
         if let p = peripheral { central?.cancelPeripheralConnection(p) }
         peripheral = nil; rxChar = nil; txChar = nil
         txQueue.removeAll(); writing = false; rxBuffer.removeAll()
@@ -969,29 +679,6 @@ final class BleLink: NSObject {
         guard let central, central.state == .poweredOn else {
             let st = central?.state.rawValue ?? CBManagerState.unknown.rawValue
             prbleLog("reconnect.skip central=\(central == nil ? "nil" : "yes") state=\(st)")
-            return
-        }
-        if callActive {
-            prbleLog("reconnect.callActive preferClassic=\(preferClassic)")
-            if !preferClassic {
-                startClassicFailover("reconnect")
-            } else if peripheral == nil && classicAttemptTimer == nil {
-                scheduleClassicAttempt(after: 0.35)
-            }
-            return
-        }
-        if preferClassic {
-            if isUp {
-                scheduleReturnToLE(reason: "reconnect", delay: 0.5)
-                return
-            }
-            if classicAttemptTimer != nil { return }
-            let recent = Date().timeIntervalSince(classicAttemptStartedAt ?? Date.distantPast)
-                < BleLink.classicConnectTimeout
-            if recent, let p = peripheral, p.state == .connecting || p.state == .connected {
-                return
-            }
-            fallbackToLE(reason: "reconnect")
             return
         }
         if let p = peripheral, p.state == .connected {
@@ -1035,9 +722,21 @@ final class BleLink: NSObject {
         guard let p = central.retrievePeripherals(withIdentifiers: [id]).first else { return false }
         prbleLog("connect.known id=\(id.uuidString) state=\(p.state.rawValue)")
         if p.state == .connected {
+            let gen = nextGen()
             peripheral = p
             p.delegate = self
+            rxChar = nil; txChar = nil
+            connectStartedAt = Date()
+            armConnectWatchdog(gen: gen, after: BleLink.setupTimeout, phase: .setup)
             p.discoverServices([BleLink.serviceUUID])
+        } else if p.state == .connecting {
+            let gen = nextGen()
+            peripheral = p
+            p.delegate = self
+            rxChar = nil; txChar = nil
+            connectStartedAt = Date()
+            armConnectWatchdog(gen: gen, after: BleLink.connectTimeout, phase: .connecting)
+            startFastAttach(gen: gen)
         } else {
             connect(p)
         }
@@ -1059,8 +758,8 @@ final class BleLink: NSObject {
         }
         if let current = peripheral, current === p {
             // Only treat the shared link as attached when CoreBluetooth really
-            // reports this handle connected; a stale .connecting handle must
-            // not make recovery think the link is up.
+            // reports this handle connected. Returning true for a stale
+            // .connecting handle blocked recovery forever.
             guard p.state == .connected else { return false }
             if rxChar == nil || txChar == nil {
                 p.discoverServices([BleLink.serviceUUID])
@@ -1070,13 +769,14 @@ final class BleLink: NSObject {
         prbleLog("attach.connected id=\(p.identifier.uuidString) name=\(p.name ?? "-") state=\(p.state.rawValue)")
         UserDefaults.standard.set(p.identifier.uuidString, forKey: BleLink.knownPeripheralKey)
         if p.state == .connected {
+            let gen = nextGen()
             connectTimeoutTimer?.invalidate(); connectTimeoutTimer = nil
-            normalWatchdogTimer?.invalidate(); normalWatchdogTimer = nil
             stopFastAttach()
-            nextGen()
             peripheral = p
             p.delegate = self
             rxChar = nil; txChar = nil
+            connectStartedAt = Date()
+            armConnectWatchdog(gen: gen, after: BleLink.setupTimeout, phase: .setup)
             p.discoverServices([BleLink.serviceUUID])
         } else {
             connect(p)
@@ -1116,19 +816,21 @@ final class BleLink: NSObject {
     private func connect(_ p: CBPeripheral) {
         prbleLog("connect.begin id=\(p.identifier.uuidString)")
         connectTimeoutTimer?.invalidate(); connectTimeoutTimer = nil
-        normalWatchdogTimer?.invalidate(); normalWatchdogTimer = nil
         stopFastAttach()
         let gen = nextGen()
         peripheral = p
         p.delegate = self
         rxChar = nil; txChar = nil
+        connectStartedAt = Date()
         if p.state != .connected {
             central?.connect(p, options: nil)
+            armConnectWatchdog(gen: gen, after: BleLink.connectTimeout, phase: .connecting)
+        } else {
+            armConnectWatchdog(gen: gen, after: BleLink.setupTimeout, phase: .setup)
         }
-        // Never let a dropped CoreBluetooth connect callback wedge the link
-        // forever (observed after a call and overnight). Cancel and retry with
-        // backoff; the timeout is long enough for a normal LE connect first.
-        armNormalWatchdog(gen: gen, after: BleLink.normalConnectTimeout, setup: false)
+        // A bounded single watchdog replaces the old 4s cancel loop. Let
+        // CoreBluetooth keep a normal attempt pending; only cancel if the
+        // callback is truly lost after the timeout.
         startFastAttach(gen: gen)
     }
 
@@ -1188,6 +890,17 @@ final class BleLink: NSObject {
         guard !writing, let peripheral, let rxChar, !txQueue.isEmpty else { return }
         writing = true
         lastWriteAt = Date()
+        writeWatchdogTimer?.invalidate()
+        let timer = Timer(timeInterval: 3.0, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            if self.writing && Date().timeIntervalSince(self.lastWriteAt) > 2.0 {
+                self.writing = false
+                prbleLog("write.timeout -> continue")
+                self.pump()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        writeWatchdogTimer = timer
         peripheral.writeValue(txQueue.removeFirst(), for: rxChar, type: .withResponse)
     }
 
@@ -1272,26 +985,23 @@ extension BleLink: CBCentralManagerDelegate {
             prbleLog("connect.ignored stale id=\(peripheral.identifier.uuidString)")
             return
         }
-        prbleLog("connected id=\(peripheral.identifier.uuidString) mode=\(preferClassic ? "classic" : "le")")
+        prbleLog("connected id=\(peripheral.identifier.uuidString)")
         connectTimeouts = 0
         connectFailures = 0
-        normalWatchdogTimer?.invalidate()
-        normalWatchdogTimer = nil
         let gen = nextGen()
         connectTimeoutTimer?.invalidate()
         connectTimeoutTimer = nil
-        classicAttemptTimer?.invalidate()
-        classicAttemptTimer = nil
+        connectStartedAt = Date()
         stopFastAttach()
         lastRxAt = Date()
         writing = false
+        writeWatchdogTimer?.invalidate()
+        writeWatchdogTimer = nil
         notifyRetries = 0
         txQueue.removeAll()
-        if preferClassic {
-            // The Classic L2CAP channel is open; bound service discovery and
-            // CCCD setup too, so a half-open handle cannot sit forever.
-            armClassicWatchdog(gen: gen, after: BleLink.classicSetupTimeout)
-        }
+        // Bound service/characteristic/CCCD setup too: a connected handle with
+        // no usable GATT session must not sit silently forever.
+        armConnectWatchdog(gen: gen, after: BleLink.setupTimeout, phase: .setup)
         peripheral.discoverServices([BleLink.serviceUUID])
     }
 
@@ -1302,22 +1012,15 @@ extension BleLink: CBCentralManagerDelegate {
             prbleLog("disconnect.ignored stale id=\(peripheral.identifier.uuidString)")
             return
         }
-        prbleLog("disconnected error=\(error?.localizedDescription ?? "none") callActive=\(callActive) preferClassic=\(preferClassic)")
+        prbleLog("disconnected error=\(error?.localizedDescription ?? "none")")
         connectTimeoutTimer?.invalidate()
         connectTimeoutTimer = nil
+        connectStartedAt = nil
+        writeWatchdogTimer?.invalidate()
+        writeWatchdogTimer = nil
         stopFastAttach()
         notifyRetryTimer?.invalidate()
         notifyRetryTimer = nil
-        classicAttemptTimer?.invalidate()
-        classicAttemptTimer = nil
-        classicWatchdogTimer?.invalidate()
-        classicWatchdogTimer = nil
-        normalWatchdogTimer?.invalidate()
-        normalWatchdogTimer = nil
-        returnToLETimer?.invalidate()
-        returnToLETimer = nil
-        classicAttemptStartedAt = nil
-        classicAttempts = 0
         rxChar = nil; txChar = nil
         writing = false
         txQueue.removeAll()
@@ -1325,43 +1028,6 @@ extension BleLink: CBCentralManagerDelegate {
         self.peripheral = nil
         delegate?.bleLink(self, ready: false)
         let gen = nextGen()
-        if callActive {
-            // Mid-call LE loss: the existing HFP Classic ACL lets iOS open
-            // GATT over BR/EDR (CATT). Leave the attempt pending; iOS needs
-            // roughly 10-15 s to fall back from LE to CATT.
-            if preferClassic {
-                prbleLog("classic.failover.retry reason=linkLost")
-            } else {
-                prbleLog("classic.failover.begin reason=linkLost")
-            }
-            preferClassic = true
-            classicAttemptStartedAt = Date()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-                guard let self, gen == self.attemptGen, !self.isUp else { return }
-                if self.preferClassic {
-                    self.scheduleClassicAttempt(after: 0.05)
-                } else {
-                    self.reconnect()
-                }
-            }
-            return
-        }
-        if preferClassic && (hasPendingHangup?() ?? false) {
-            // Call ended but HANGUP is still queued: retry Classic GATT first
-            // so the command is delivered over the existing HFP ACL.
-            prbleLog("classic.failover.retry reason=pendingHangup")
-            classicAttemptStartedAt = Date()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-                guard let self, gen == self.attemptGen, !self.isUp else { return }
-                if self.preferClassic {
-                    self.scheduleClassicAttempt(after: 0.05)
-                } else {
-                    self.reconnect()
-                }
-            }
-            return
-        }
-        preferClassic = false
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
             guard let self, gen == self.attemptGen, !self.isUp else { return }
             self.reconnect()
@@ -1396,18 +1062,11 @@ extension BleLink: CBCentralManagerDelegate {
             prbleLog("connect.failed.ignored stale id=\(peripheral.identifier.uuidString)")
             return
         }
-        prbleLog("connect.failed error=\(error?.localizedDescription ?? "none") callActive=\(callActive) preferClassic=\(preferClassic)")
+        prbleLog("connect.failed error=\(error?.localizedDescription ?? "none")")
         connectTimeoutTimer?.invalidate()
         connectTimeoutTimer = nil
-        normalWatchdogTimer?.invalidate()
-        normalWatchdogTimer = nil
+        connectStartedAt = nil
         stopFastAttach()
-        classicAttemptTimer?.invalidate()
-        classicAttemptTimer = nil
-        classicWatchdogTimer?.invalidate()
-        classicWatchdogTimer = nil
-        classicAttemptStartedAt = nil
-        classicAttempts = 0
         self.peripheral = nil
         rxChar = nil; txChar = nil
         // Keep the saved identifier: CoreBluetooth resolves it even after the
@@ -1415,16 +1074,6 @@ extension BleLink: CBCentralManagerDelegate {
         // path. Try it again, or attach to the shared connection / scan.
         UserDefaults.standard.set(peripheral.identifier.uuidString,
                                   forKey: BleLink.knownPeripheralKey)
-        if preferClassic {
-            if callActive {
-                prbleLog("classic.connectFailed -> retry")
-                scheduleClassicAttempt(after: 1.0)
-            } else {
-                prbleLog("classic.connectFailed after callEnded -> fallback LE")
-                fallbackToLE(reason: "classicFailed")
-            }
-            return
-        }
         connectFailures += 1
         let delay = min(pow(2.0, Double(max(0, connectFailures - 1))), 15.0)
         prbleLog("connect.retry in \(Int(delay))s (failure \(connectFailures))")
@@ -1470,8 +1119,8 @@ extension BleLink: CBPeripheralDelegate {
             notifyRetries = 0
             notifyRetryTimer?.invalidate()
             notifyRetryTimer = nil
+            cancelConnectWatchdog()
             delegate?.bleLink(self, ready: rxChar != nil)
-            linkDidBecomeReady()
         } else {
             // The CCCD write is encrypted, so the link is only usable after iOS
             // has bonded. didUpdateNotificationStateFor reports success/error.
@@ -1505,8 +1154,8 @@ extension BleLink: CBPeripheralDelegate {
             lastRxAt = Date()
             notifyRetryTimer?.invalidate()
             notifyRetryTimer = nil
+            cancelConnectWatchdog()
             delegate?.bleLink(self, ready: rxChar != nil)
-            linkDidBecomeReady()
         }
     }
 
@@ -1520,6 +1169,11 @@ extension BleLink: CBPeripheralDelegate {
     }
 
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        writeWatchdogTimer?.invalidate()
+        writeWatchdogTimer = nil
+        if let error {
+            prbleLog("write.error=\(error.localizedDescription)")
+        }
         writing = false
         pump()
     }
