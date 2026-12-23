@@ -844,6 +844,14 @@ final class PhoneModel: ObservableObject {
         // hfp=true first deadlocks the route. When the HFP port appears, the
         // configuration observer rebuilds this into the 4-channel crossbar.
         startBleEngine()
+        // If the call is already ACTIVE and CallKit has activated audio, the
+        // engine just started against the final route: request SCO now so the
+        // first ACTIVE does not need to rebuild the engine.
+        if bleActive, callKitAudioActive, callState.isActive, bleEngine != nil {
+            reapplyBleMaps("configured")
+            _ = RelayLinkManager.shared.hfSco()
+            appendLog("BLE audio configured for active call; requested SCO")
+        }
     }
 
     /// dualRoute's built-in side is exposed as a 2-channel stereo pair. The
@@ -1471,12 +1479,16 @@ final class PhoneModel: ObservableObject {
         // A DIAL that actually went out supersedes a queued HANGUP from the
         // previous call; if the dial failed above, keep it queued.
         RelayLinkManager.shared.cancelPendingHangup()
-        appendLog("audio starts after DIAL to open SCO")
-        configureBleAudio()
+        // Show the iPhone call UI immediately. Audio setup (which can block for
+        // several seconds) is deferred until CallKit activates the audio session,
+        // so the Digit cannot connect before the iPhone UI/audio is ready.
         callKit.startOutgoingCall(number: number) { [weak self] uuid in
             guard let self, uuid == nil else { return }
             self.usingCallKit = false
+            self.appendLog("CallKit start failed; starting BLE audio in-app")
+            self.configureBleAudio()
         }
+        appendLog("audio starts after CallKit activation")
         // Do not fake a connected call. The Digit sends STATE DIALING/ACTIVE;
         // if the BLE link is lost, the reconnect path keeps the UI and retries.
     }
@@ -1560,6 +1572,14 @@ final class PhoneModel: ObservableObject {
                 appendLog("BLE volume: target \(Int((Double(v) * 100).rounded()))% (\(isSpeaker ? "speaker" : "earpiece"))")
             }
             reportCallKitConnectedIfPossible()
+            if !callKitAudioActive {
+                // STATE ACTIVE can arrive from the Digit before CallKit has
+                // activated the audio session. Requesting SCO / applying maps
+                // now locks in the pre-activation dualRoute channel order
+                // (mic loops to the iPhone speaker). Wait for didActivate.
+                appendLog("BLE active before CallKit audio activation; deferring SCO/maps")
+                break
+            }
             if wasActive {
                 // Periodic STATE ACTIVE re-assert (self-heal after a dropped
                 // notify). Do not re-run the heavy map/tap/engine work on every
@@ -1579,6 +1599,8 @@ final class PhoneModel: ObservableObject {
                 reapplyBleMaps("active")
                 _ = RelayLinkManager.shared.hfSco()
                 appendLog("BLE active: keeping audio engine, requested SCO")
+            } else if bleRestarting {
+                appendLog("BLE active while audio engine restart pending; SCO will follow")
             } else {
                 configureBleAudio()
             }
