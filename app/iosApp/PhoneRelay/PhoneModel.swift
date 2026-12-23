@@ -1,4 +1,4 @@
-﻿import AVFAudio
+import AVFAudio
 import AudioToolbox
 import Combine
 import Contacts
@@ -794,18 +794,14 @@ final class PhoneModel: ObservableObject {
         lastError = "The Wi-Fi SIM phone is not connected."
     }
 
-    func confirmDeviceTypeAndPlaceCall() {
+    /// iOS does not expose the Bluetooth Device Type setting, so this is a
+    /// best-effort gate: the call is NOT placed when the reminder is shown.
+    /// Tapping OK records the acknowledgement; the user must then place the
+    /// call again (after checking Settings).
+    func acknowledgeDeviceTypePrompt() {
         if let id = pendingPromptedPeripheralID {
             UserDefaults.standard.set(id, forKey: "bleDeviceTypeConfirmedID")
         }
-        let number = pendingDialNumber
-        pendingDialNumber = nil
-        pendingPromptedPeripheralID = nil
-        showDeviceTypePrompt = false
-        if let number { placeBleCall(number) }
-    }
-
-    func cancelDeviceTypePrompt() {
         pendingDialNumber = nil
         pendingPromptedPeripheralID = nil
         showDeviceTypePrompt = false
@@ -1396,8 +1392,7 @@ final class PhoneModel: ObservableObject {
         }
         // A DIAL that actually went out supersedes a queued HANGUP from the
         // previous call; if the dial failed above, keep it queued.
-        RelayLinkManager.shared.prepareForNewCall()
-        RelayLinkManager.shared.setCallActive(true)
+        RelayLinkManager.shared.cancelPendingHangup()
         appendLog("audio starts after DIAL to open SCO")
         configureBleAudio()
         callKit.startOutgoingCall(number: number) { [weak self] uuid in
@@ -1423,7 +1418,6 @@ final class PhoneModel: ObservableObject {
         isSpeaker = false
         bleCallNumber = number
         callState = .incoming(number)
-        RelayLinkManager.shared.setCallActive(true)
         pendingIncomingNumber = number
         lanRingStartedAt = Date()
         usingCallKit = true
@@ -1973,9 +1967,7 @@ final class PhoneModel: ObservableObject {
         lan.stopAudio()
         callKitAudioActive = false
         pendingCallKitConnected = false
-        let endedBleCall = bleActive
         bleActive = false
-        if endedBleCall { RelayLinkManager.shared.setCallActive(false) }
         bleCallNumber = nil
         bleAudioRecoveries = 0
         bleLastRecoveryAt = nil
