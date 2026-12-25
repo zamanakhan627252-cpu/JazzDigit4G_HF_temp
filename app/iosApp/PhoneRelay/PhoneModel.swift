@@ -1201,41 +1201,27 @@ final class PhoneModel: ObservableObject {
     /// player stream.
     private func bleCrossbarMap(_ channels: Int) -> [Int32] {
         var map = [Int32](repeating: -1, count: channels)
-        // Derive the HFP and built-in port offsets from the current route.
-        // With one clean Bluetooth entry this is HFP=0, speaker=2 (the
-        // tone-tested layout), but iOS can reorder ports (for example while a
-        // stale duplicate Digit entry is connected). Hard-coding 2/3 in that
-        // state fed the iPhone mic back into its own earpiece. Fall back to
-        // the tested layout if the route metadata is not usable.
-        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
-        var hfpOffset: Int?
-        var speakerOffset: Int?
-        var offset = 0
-        for p in outputs {
-            let n = max(p.channels?.count ?? 1, 1)
-            if p.portType == .bluetoothHFP, hfpOffset == nil { hfpOffset = offset }
-            if p.portType == .builtInSpeaker, speakerOffset == nil { speakerOffset = offset }
-            offset += n
-        }
-        var hfp = hfpOffset ?? 0
-        var spk = speakerOffset ?? 2
-        if hfp + 2 > channels || spk + 2 > channels {
-            hfp = 0
-            spk = 2
-        }
+        // dualRoute's four global hardware output channels are ordered
+        // built-in pair first (0/1), then Bluetooth HFP pair (2/3).
+        // currentRoute.outputs lists the ports in a different order and its
+        // channelNumber is per-port, so neither can infer this global order.
+        // Using route order put the iPhone mic on the built-in speaker and the
+        // far end back into the HFP uplink (mic loopback, no call audio).
+        let builtInBase = 0
+        let hfpBase = 2
         // HFP pair carries the iPhone mic (near end) to the Digit.
-        if hfp < channels { map[hfp] = 0 }
-        if hfp + 1 < channels { map[hfp + 1] = 0 }
-        // Built-in pair: the calibrated earpiece channel is the second
-        // channel of the built-in speaker pair (3 when speaker starts at 2).
-        // In earpiece mode only that channel gets the far end; speaker mode
-        // uses both built-in channels.
+        if hfpBase < channels { map[hfpBase] = 0 }
+        if hfpBase + 1 < channels { map[hfpBase + 1] = 0 }
+        // Built-in pair: rel=1 (global channel 3) is the calibrated earpiece on
+        // iPhone SE 2; rel=0 (channel 2) is the other built-in channel. In
+        // earpiece mode only the calibrated channel gets the far end; speaker
+        // mode feeds both built-in channels.
         if isSpeaker {
-            if spk < channels { map[spk] = 1 }
-            if spk + 1 < channels { map[spk + 1] = 1 }
+            if builtInBase < channels { map[builtInBase] = 1 }
+            if builtInBase + 1 < channels { map[builtInBase + 1] = 1 }
         } else {
             let rel = (earpieceChannel == 2) ? 0 : 1
-            let ch = spk + rel
+            let ch = builtInBase + rel
             if ch < channels { map[ch] = 1 }
         }
         return map
