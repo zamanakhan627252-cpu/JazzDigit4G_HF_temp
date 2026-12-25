@@ -114,6 +114,8 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
     @Published private(set) var isAttested = false
     private var pendingHangup = false
     private var hangupUntilEnded = false
+    private var everAttested = false
+    private var skipAttestUntil: Date?
     private var hangupRetryTimer: Timer?
     private var hangupDeadline = Date.distantPast
     private var hangupLogTick = 0
@@ -139,7 +141,14 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
     /// Called by PhoneModel after a call ends / CallKit audio deactivates so the
     /// BLE control link is re-established immediately after SCO closes.
     func callEndedAndAudioStopped() {
-        prbleLog("manager.callEndedAndAudioStopped ready=\(isReady) attested=\(isAttested)")
+        prbleLog("manager.callEndedAndAudioStopped ready=\(isReady) attested=\(isAttested) up=\(ble.isUp)")
+        // Call ended while the BLE link is down: on the next reconnect use the
+        // cached trusted device and skip the slow CHAL/ATT exchange. Bounded to
+        // this call-end reconnect only. The link is still bonded/encrypted.
+        if !ble.isUp && everAttested {
+            skipAttestUntil = Date().addingTimeInterval(30)
+            prbleLog("attest.skip armed for call-end reconnect")
+        }
         ble.callEndedReconnectKick()
         if isReady && !isAttested {
             beginAttestationWithRetry()
@@ -153,6 +162,8 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
         hangupRetryTimer = nil
         pendingHangup = false
         hangupUntilEnded = false
+        everAttested = false
+        skipAttestUntil = nil
         ble.stop()
         isReady = false
     }
@@ -319,6 +330,8 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
         if !trusted { return }
         _ = ble.sendLine("AUTHOK")
         isAttested = true
+        everAttested = true
+        skipAttestUntil = nil
         attestNonces.removeAll()
         flushPending()
         delegate?.relayLink(self, attestation: fields)
@@ -345,6 +358,17 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
             // headset COD/HFP features and waits for the iPhone AG to link.
             _ = ble.sendLine("HELLO ios")
             setKeptAlive(true)
+            if let until = skipAttestUntil, until > Date(), everAttested {
+                skipAttestUntil = nil
+                prbleLog("attestation skipped (call-end reconnect, cached trusted device)")
+                _ = ble.sendLine("AUTHOK")
+                isAttested = true
+                attestNonces.removeAll()
+                flushPending()
+                ping()
+                return
+            }
+            skipAttestUntil = nil
             flushPending()
             beginAttestationWithRetry()
             ping()
@@ -586,9 +610,9 @@ final class BleLink: NSObject {
         }
         // A call can end while an earlier reconnect is still stuck in
         // .connecting; cancel that stale handle so the link comes back now.
-        if resetStaleConnectingIfNeeded(maxAge: 2.0) {
+        if resetStaleConnectingIfNeeded(maxAge: 0.0) {
             startFastReconnectTimer()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
                 guard let self, !self.isUp else { return }
                 if UIApplication.shared.applicationState == .active {
                     self.beginScan()
@@ -617,7 +641,7 @@ final class BleLink: NSObject {
 
     private func startFastReconnectTimer() {
         fastReconnectTimer?.invalidate()
-        let timer = Timer(timeInterval: 0.15, repeats: true) { [weak self] timer in
+        let timer = Timer(timeInterval: 0.10, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
             guard Date() < self.fastReconnectUntil else {
                 self.stopFastReconnect()
@@ -635,7 +659,7 @@ final class BleLink: NSObject {
                 if p.state == .disconnected {
                     self.central?.connect(p, options: nil)
                 } else if p.state == .connecting {
-                    _ = self.resetStaleConnectingIfNeeded(maxAge: 3.0)
+                    _ = self.resetStaleConnectingIfNeeded(maxAge: 1.5)
                 }
             } else if UIApplication.shared.applicationState == .active {
                 self.beginScan()
@@ -1045,7 +1069,7 @@ extension BleLink: CBCentralManagerDelegate {
         self.peripheral = nil
         delegate?.bleLink(self, ready: false)
         let gen = nextGen()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
             guard let self, gen == self.attemptGen, !self.isUp else { return }
             self.reconnect()
         }
