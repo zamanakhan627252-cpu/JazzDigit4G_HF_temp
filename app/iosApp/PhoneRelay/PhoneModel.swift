@@ -979,7 +979,11 @@ final class PhoneModel: ObservableObject {
                 if let startError {
                     if self.bleTapInstalled {
                         self.bleTapInstalled = false
-                        self.bleTeardownQueue.async { engine.inputNode.removeTap(onBus: 0) }
+                        self.bleTeardownQueue.async {
+                            withExtendedLifetime(player) {
+                                engine.inputNode.removeTap(onBus: 0)
+                            }
+                        }
                     }
                     let prefix = minimal ? "BLE minimal engine failed: " : "BLE audio engine failed: "
                     self.appendLog(prefix + startError.localizedDescription)
@@ -1544,6 +1548,7 @@ final class PhoneModel: ObservableObject {
         bleReconnectTimer?.invalidate()
         bleReconnectTimer = nil
         let oldEngine = bleEngine
+        let oldPlayer = blePlayer
         let hadTap = bleTapInstalled
         bleTapInstalled = false
         bleLastTapAt = nil
@@ -1555,8 +1560,16 @@ final class PhoneModel: ObservableObject {
         bleStereoFormat = nil
         if let oldEngine {
             bleTeardownQueue.async {
-                if hadTap { oldEngine.inputNode.removeTap(onBus: 0) }
-                oldEngine.stop()
+                // Keep oldPlayer alive until after removeTap returns. Otherwise
+                // the tap block (which captures player) can drop the last
+                // reference inside AVFAudio's RealtimeMessenger queue, where
+                // ~AVAudioPlayerNode -> StopImpl() dispatch_syncs on that same
+                // queue and crashes with "dispatch_sync called on queue already
+                // owned by current thread".
+                withExtendedLifetime(oldPlayer) {
+                    if hadTap { oldEngine.inputNode.removeTap(onBus: 0) }
+                    oldEngine.stop()
+                }
             }
         }
     }
