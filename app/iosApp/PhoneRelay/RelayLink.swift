@@ -146,7 +146,7 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
         // cached trusted device and skip the slow CHAL/ATT exchange. Bounded to
         // this call-end reconnect only. The link is still bonded/encrypted.
         if !ble.isUp && everAttested {
-            skipAttestUntil = Date().addingTimeInterval(30)
+            skipAttestUntil = Date().addingTimeInterval(120)
             prbleLog("attest.skip armed for call-end reconnect")
         }
         ble.callEndedReconnectKick()
@@ -608,6 +608,10 @@ final class BleLink: NSObject {
             if Date().timeIntervalSince(lastRxAt) > 5 { recoverStaleLink() }
             return
         }
+        // An existing scan started during the call may be suppressed by 2.4 GHz
+        // coexistence and stop delivering discoveries even after SCO closes.
+        // Restart it fresh when the call ends.
+        central.stopScan()
         // A call can end while an earlier reconnect is still stuck in
         // .connecting; cancel that stale handle so the link comes back now.
         if resetStaleConnectingIfNeeded(maxAge: 0.0) {
@@ -641,6 +645,7 @@ final class BleLink: NSObject {
 
     private func startFastReconnectTimer() {
         fastReconnectTimer?.invalidate()
+        var ticks = 0
         let timer = Timer(timeInterval: 0.10, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
             guard Date() < self.fastReconnectUntil else {
@@ -655,6 +660,7 @@ final class BleLink: NSObject {
                 self.stopFastReconnect()
                 return
             }
+            ticks += 1
             if let p = self.peripheral {
                 if p.state == .disconnected {
                     self.central?.connect(p, options: nil)
@@ -662,6 +668,9 @@ final class BleLink: NSObject {
                     _ = self.resetStaleConnectingIfNeeded(maxAge: 1.5)
                 }
             } else if UIApplication.shared.applicationState == .active {
+                // Refresh the scan ~once a second: iOS can keep an old scan
+                // "active" without delivering results after an audio transition.
+                if ticks % 10 == 0 { self.central?.stopScan() }
                 self.beginScan()
             } else if self.connectKnown() {
                 // connect.begin logged
