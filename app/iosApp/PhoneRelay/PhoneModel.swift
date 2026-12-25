@@ -404,6 +404,7 @@ final class PhoneModel: ObservableObject {
     private let bleTeardownQueue = DispatchQueue(label: "com.labnexus.phonerelay.ble.audio-teardown", qos: .utility)
     private var bleEngineStarting = false
     private var bleLinkDownSince: Date?
+    private var bleNoHfpHoldSince: Date?
     private var bleEngineStartGeneration = 0
     private var bleConfigRestartWork: DispatchWorkItem?
     private var bleMinimalRebuildWork: DispatchWorkItem?
@@ -861,10 +862,10 @@ final class PhoneModel: ObservableObject {
         // If the call is already ACTIVE and CallKit has activated audio, the
         // engine just started against the final route: request SCO now so the
         // first ACTIVE does not need to rebuild the engine.
-        if bleActive, callKitAudioActive, callState.isActive, bleEngine != nil {
+        if bleActive, callKitAudioActive, callState.isInCall, bleEngine != nil {
             reapplyBleMaps("configured")
             _ = RelayLinkManager.shared.hfSco()
-            appendLog("BLE audio configured for active call; requested SCO")
+            appendLog("BLE audio configured for call; requested SCO")
         }
     }
 
@@ -1007,10 +1008,10 @@ final class PhoneModel: ObservableObject {
                 self.bleLastTapAt = Date()
                 self.bleHfpZeroSince = nil
                 self.startBleWatchdog()
-                if self.bleActive, self.callKitAudioActive, self.callState.isActive {
+                if self.bleActive, self.callKitAudioActive, self.callState.isInCall {
                     self.reapplyBleMaps("configured")
                     _ = RelayLinkManager.shared.hfSco()
-                    self.appendLog("BLE audio configured for active call; requested SCO")
+                    self.appendLog("BLE audio ready for call; requested SCO")
                 }
             }
         }
@@ -1419,6 +1420,20 @@ final class PhoneModel: ObservableObject {
                     return
                 }
             }
+            let session = AVAudioSession.sharedInstance()
+            let routeHFP = session.currentRoute.inputs.contains { $0.portType == .bluetoothHFP }
+            let availHFP = (session.availableInputs ?? []).contains { $0.portType == .bluetoothHFP }
+            if !RelayLinkManager.shared.isReady, !routeHFP, !availHFP {
+                if bleNoHfpHoldSince == nil { bleNoHfpHoldSince = now }
+                if let since = bleNoHfpHoldSince, now.timeIntervalSince(since) > 4.0 {
+                    appendLog("HFP/SCO closed while BLE down -> ending call UI")
+                    _ = RelayLinkManager.shared.hangup()
+                    resetCall()
+                    return
+                }
+            } else {
+                bleNoHfpHoldSince = nil
+            }
         }
         guard bleActive, callState.isInCall, bleEngine != nil, !bleEngineStarting else { return }
         // Third signal: if far-end audio is flowing, the call is genuinely up
@@ -1480,12 +1495,15 @@ final class PhoneModel: ObservableObject {
 
     private func recoverBleAudio(_ reason: String) {
         guard bleActive, callState.isInCall, !bleEngineStarting else { return }
-        // Four consecutive failed recoveries with no healthy audio means the
-        // relay call itself is gone (the Digit already ended it). Stop
-        // restarting the engine on a dead route and clear the stale UI.
+        // Do NOT tear down the call UI just because the tap stalled; SCO setup
+        // can be slow and the Digit owns when the call actually ends. After 4
+        // failed recoveries rebuild the engine safely (off the main thread for
+        // teardown) and keep the call UI.
         if bleAudioRecoveries >= 4 {
-            appendLog("BLE audio not restored after 4 recoveries; ending the stale call UI")
-            resetCall()
+            if bleAudioRecoveries == 4 || bleAudioRecoveries % 10 == 0 {
+                appendLog("BLE audio not restored after \(bleAudioRecoveries) recoveries; rebuilding audio engine safely")
+                restartBleAudio()
+            }
             return
         }
         // Retry with a cooldown instead of permanently giving up after three
@@ -1581,6 +1599,7 @@ final class PhoneModel: ObservableObject {
         bleHfpZeroSince = nil
         bleAudioSeenAt = nil
         bleLinkDownSince = nil
+        bleNoHfpHoldSince = nil
         bleScoMapsApplied = false
         bleVolumeSetForCall = false
         callKitAudioActive = false
@@ -1600,6 +1619,8 @@ final class PhoneModel: ObservableObject {
         // A DIAL that actually went out supersedes a queued HANGUP from the
         // previous call; if the dial failed above, keep it queued.
         RelayLinkManager.shared.cancelPendingHangup()
+        _ = RelayLinkManager.shared.hfSco()
+        appendLog("HFSCO requested right after DIAL")
         // Show the iPhone call UI immediately. Audio setup (which can block for
         // several seconds) is deferred until CallKit activates the audio session,
         // so the Digit cannot connect before the iPhone UI/audio is ready.
@@ -1638,6 +1659,7 @@ final class PhoneModel: ObservableObject {
         bleHfpZeroSince = nil
         bleAudioSeenAt = nil
         bleLinkDownSince = nil
+        bleNoHfpHoldSince = nil
         bleScoMapsApplied = false
         bleVolumeSetForCall = false
         callKitAudioActive = false
@@ -2196,6 +2218,7 @@ final class PhoneModel: ObservableObject {
         bleLastTapAt = nil
         bleHfpZeroSince = nil
         bleLinkDownSince = nil
+        bleNoHfpHoldSince = nil
         stopBleEngine()
         if RelayLinkMode.current == .bluetooth {
             // Reconnect aggressively as soon as the call is over (and again when
@@ -2626,6 +2649,7 @@ extension PhoneModel: CallKitManagerDelegate {
             // watchdog rebuilt it ~10 s later.
             appendLog("BLE audio: rebuilding engine after CallKit activation")
             restartBleAudio()
+            _ = RelayLinkManager.shared.hfSco()
             if pendingCallKitConnected, callState.isInCall {
                 pendingCallKitConnected = false
                 callKit.reportConnected()
