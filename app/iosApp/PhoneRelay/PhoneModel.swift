@@ -398,6 +398,12 @@ final class PhoneModel: ObservableObject {
     private var bleWatchdogTimer: Timer?
     private var bleConfigObserver: NSObjectProtocol?
     private var bleLastConfigRestart: Date?
+    private let bleAudioStartQueue = DispatchQueue(label: "com.labnexus.phonerelay.ble.audio-start", qos: .userInitiated)
+    private var bleEngineStarting = false
+    private var bleEngineStartGeneration = 0
+    private var bleConfigRestartWork: DispatchWorkItem?
+    private var bleMinimalRebuildWork: DispatchWorkItem?
+    private var bleConfigRestartTries = 0
     private var bleRouteObserver: NSObjectProtocol?
     /// True while the fallback 2-ch engine is running because AVAudioSession
     /// did not yet expose a BluetoothHFP route. The watchdog polls the route
@@ -833,6 +839,10 @@ final class PhoneModel: ObservableObject {
             appendLog("BLE category prepared; engine deferred until ACTIVE")
             return
         }
+        if bleEngineStarting {
+            appendLog("BLE audio engine start already in progress")
+            return
+        }
         try? session.setActive(true)
         appendLog("BLE local output: \(isSpeaker ? "speaker" : "earpiece ch \(earpieceChannel)")")
         let hasHFP = session.currentRoute.inputs.contains { $0.portType == .bluetoothHFP }
@@ -860,32 +870,19 @@ final class PhoneModel: ObservableObject {
     /// alone and leave the bottom speaker silent. The user can calibrate the
     /// channel from Settings after running the loopback channel test.
     private func startBleEngine() {
-        guard bleEngine == nil else { return }
+        guard bleEngine == nil, !bleEngineStarting else { return }
         let engine = AVAudioEngine()
         bleConfigObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
         ) { [weak self] _ in
             guard let self, self.bleActive, self.callState.isInCall else { return }
-            let now = Date()
-            if let last = self.bleLastConfigRestart, now.timeIntervalSince(last) < 1.5 { return }
-            self.bleLastConfigRestart = now
-            self.appendLog("BLE engine configuration changed -> rebuilding for SCO")
-            self.restartBleAudio()
+            self.scheduleBleConfigRestart()
         }
         bleRouteObserver = NotificationCenter.default.addObserver(
             forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
             guard let self, self.bleActive, self.callState.isInCall, self.bleMinimalEngine else { return }
-            let session = AVAudioSession.sharedInstance()
-            let hasHFP = session.currentRoute.inputs.contains { $0.portType == .bluetoothHFP }
-            let availHFP = (session.availableInputs ?? []).contains { $0.portType == .bluetoothHFP }
-            self.appendLog("BLE route changed while waiting for HFP: route=\(hasHFP) avail=\(availHFP)")
-            guard hasHFP || availHFP else { return }
-            let now = Date()
-            if let last = self.bleLastConfigRestart, now.timeIntervalSince(last) < 1.0 { return }
-            self.bleLastConfigRestart = now
-            self.appendLog("BLE HFP route appeared -> rebuilding for SCO")
-            self.restartBleAudio()
+            self.scheduleBleMinimalRebuild()
         }
         let input = engine.inputNode
         let outFormat = engine.outputNode.outputFormat(forBus: 0)
@@ -920,29 +917,8 @@ final class PhoneModel: ObservableObject {
 
         bleStereoFormat = stereoFormat
         installBleInputTap(engine: engine, player: player, stereoFormat: stereoFormat, reason: "initial")
-
-        do {
-            try engine.start()
-            // AVAudioEngine initialises the output unit during start(), which
-            // resets a map set beforehand. Apply and verify it now, before any
-            // tap buffer is played.
-            reapplyBleMaps(on: engine, reason: "post-start")
-            player.play()
-            bleEngine = engine
-            blePlayer = player
-            bleMinimalEngine = false
-            bleLastTapAt = Date()
-            bleHfpZeroSince = nil
-            startBleWatchdog()
-            let rate = engine.inputNode.inputFormat(forBus: 0).sampleRate
-            appendLog("BLE audio engine started (in=\(rate)Hz/2ch out=\(outFormat.sampleRate)Hz/\(totalCh)ch, post-start crossbar)")
-        } catch {
-            if bleTapInstalled {
-                input.removeTap(onBus: 0)
-                bleTapInstalled = false
-            }
-            appendLog("BLE audio engine failed: \(error.localizedDescription)")
-        }
+        finishBleEngineStart(engine: engine, player: player, outFormat: outFormat,
+                             totalCh: totalCh, minimal: false, stereoFormat: stereoFormat)
     }
 
     /// Minimal engine used before the HFP port is exposed. Starting the input
@@ -971,26 +947,126 @@ final class PhoneModel: ObservableObject {
             }
         }
 
-        do {
-            try engine.start()
-            player.play()
-            bleEngine = engine
-            blePlayer = player
-            bleStereoFormat = stereoFormat
-            bleMinimalEngine = true
-            bleLastHfpProbe = Date.distantPast
-            bleLastHfpState = ""
-            bleLastTapAt = Date()
-            bleHfpZeroSince = nil
-            startBleWatchdog()
-            appendLog("BLE minimal engine started (out \(outFormat.channelCount)ch); waiting for HFP route")
-        } catch {
-            if bleTapInstalled {
-                input.removeTap(onBus: 0)
-                bleTapInstalled = false
+        finishBleEngineStart(engine: engine, player: player, outFormat: outFormat,
+                             totalCh: Int(outFormat.channelCount), minimal: true,
+                             stereoFormat: stereoFormat)
+    }
+
+    /// Starts AVAudioEngine on a background queue so a slow start cannot freeze
+    /// the main thread (BLE STATE/CallKit/UI). All engine mutations and the
+    /// post-start map reapply still happen on the main thread.
+    private func finishBleEngineStart(engine: AVAudioEngine, player: AVAudioPlayerNode,
+                                      outFormat: AVAudioFormat, totalCh: Int,
+                                      minimal: Bool, stereoFormat: AVAudioFormat) {
+        bleEngineStarting = true
+        bleEngineStartGeneration &+= 1
+        let gen = bleEngineStartGeneration
+        bleAudioStartQueue.async { [weak self] in
+            var startError: Error?
+            do { try engine.start() } catch { startError = error }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { engine.stop(); return }
+                guard gen == self.bleEngineStartGeneration, self.bleActive else {
+                    engine.stop()
+                    return
+                }
+                self.bleEngineStarting = false
+                if let startError {
+                    if self.bleTapInstalled {
+                        engine.inputNode.removeTap(onBus: 0)
+                        self.bleTapInstalled = false
+                    }
+                    let prefix = minimal ? "BLE minimal engine failed: " : "BLE audio engine failed: "
+                    self.appendLog(prefix + startError.localizedDescription)
+                    return
+                }
+                if !minimal {
+                    // AVAudioEngine initialises the output unit during start(), which
+                    // resets a map set beforehand. Apply and verify it now, before any
+                    // tap buffer is played.
+                    self.reapplyBleMaps(on: engine, reason: "post-start")
+                }
+                player.play()
+                self.bleEngine = engine
+                self.blePlayer = player
+                self.bleStereoFormat = stereoFormat
+                if minimal {
+                    self.bleMinimalEngine = true
+                    self.bleLastHfpProbe = Date.distantPast
+                    self.bleLastHfpState = ""
+                    self.appendLog("BLE minimal engine started (out \(outFormat.channelCount)ch); waiting for HFP route")
+                } else {
+                    self.bleMinimalEngine = false
+                    let rate = engine.inputNode.inputFormat(forBus: 0).sampleRate
+                    self.appendLog("BLE audio engine started (in=\(rate)Hz/2ch out=\(outFormat.sampleRate)Hz/\(totalCh)ch, post-start crossbar)")
+                }
+                self.bleLastTapAt = Date()
+                self.bleHfpZeroSince = nil
+                self.startBleWatchdog()
+                if self.bleActive, self.callKitAudioActive, self.callState.isActive {
+                    self.reapplyBleMaps("configured")
+                    _ = RelayLinkManager.shared.hfSco()
+                    self.appendLog("BLE audio configured for active call; requested SCO")
+                }
             }
-            appendLog("BLE minimal engine failed: \(error.localizedDescription)")
         }
+    }
+
+    /// Debounce engine-configuration rebuilds. During the connected transition
+    /// iOS can briefly drop the BluetoothHFP route; rebuilding immediately used
+    /// to fall back to the minimal engine and then rebuild a second time when
+    /// HFP returned. Wait up to ~4 s for HFP to settle first.
+    private func scheduleBleConfigRestart(delay: TimeInterval = 0.8) {
+        bleConfigRestartWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.bleActive, self.callState.isInCall else { return }
+            if self.bleEngineStarting {
+                self.scheduleBleConfigRestart(delay: 0.5)
+                return
+            }
+            let session = AVAudioSession.sharedInstance()
+            let hasHFP = session.currentRoute.inputs.contains { $0.portType == .bluetoothHFP }
+                || (session.availableInputs ?? []).contains { $0.portType == .bluetoothHFP }
+            if !self.bleMinimalEngine && !hasHFP && self.bleConfigRestartTries < 8 {
+                self.bleConfigRestartTries += 1
+                self.scheduleBleConfigRestart(delay: 0.5)
+                return
+            }
+            let now = Date()
+            if let last = self.bleLastConfigRestart, now.timeIntervalSince(last) < 1.0 {
+                self.scheduleBleConfigRestart(delay: 0.5)
+                return
+            }
+            self.bleConfigRestartTries = 0
+            self.bleLastConfigRestart = now
+            self.appendLog("BLE engine configuration changed -> rebuilding for SCO (hfp=\(hasHFP))")
+            self.restartBleAudio()
+        }
+        bleConfigRestartWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// Debounce the minimal-engine -> 4-channel rebuild when HFP appears.
+    private func scheduleBleMinimalRebuild() {
+        bleMinimalRebuildWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.bleActive, self.callState.isInCall, self.bleMinimalEngine else { return }
+            let session = AVAudioSession.sharedInstance()
+            let hasHFP = session.currentRoute.inputs.contains { $0.portType == .bluetoothHFP }
+            let availHFP = (session.availableInputs ?? []).contains { $0.portType == .bluetoothHFP }
+            self.appendLog("BLE route changed while waiting for HFP: route=\(hasHFP) avail=\(availHFP)")
+            guard hasHFP || availHFP else { return }
+            let now = Date()
+            if let last = self.bleLastConfigRestart, now.timeIntervalSince(last) < 1.0 {
+                self.scheduleBleMinimalRebuild()
+                return
+            }
+            self.bleLastConfigRestart = now
+            self.appendLog("BLE HFP route appeared -> rebuilding for SCO")
+            self.restartBleAudio()
+        }
+        bleMinimalRebuildWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
     }
 
     /// (Re)install the input tap against the *current* input format. The tap
@@ -1310,7 +1386,7 @@ final class PhoneModel: ObservableObject {
     }
 
     private func bleWatchdogTick() {
-        guard bleActive, callState.isInCall, bleEngine != nil else { return }
+        guard bleActive, callState.isInCall, bleEngine != nil, !bleEngineStarting else { return }
         let now = Date()
         // Third signal: if far-end audio is flowing, the call is genuinely up
         // even when the BLE control link is down. Promote the UI to active and
@@ -1359,7 +1435,7 @@ final class PhoneModel: ObservableObject {
             if (routeHFP || availHFP), now.timeIntervalSince(bleLastHfpProbe) >= 1.0 {
                 bleLastHfpProbe = now
                 appendLog("BLE HFP port available but still minimal -> rebuilding for SCO")
-                restartBleAudio()
+                scheduleBleMinimalRebuild()
                 return
             }
         }
@@ -1370,7 +1446,7 @@ final class PhoneModel: ObservableObject {
     }
 
     private func recoverBleAudio(_ reason: String) {
-        guard bleActive, callState.isInCall else { return }
+        guard bleActive, callState.isInCall, !bleEngineStarting else { return }
         // Four consecutive failed recoveries with no healthy audio means the
         // relay call itself is gone (the Digit already ended it). Stop
         // restarting the engine on a dead route and clear the stale UI.
@@ -1396,6 +1472,13 @@ final class PhoneModel: ObservableObject {
     }
 
     private func stopBleEngine() {
+        bleEngineStartGeneration &+= 1
+        bleEngineStarting = false
+        bleConfigRestartWork?.cancel()
+        bleConfigRestartWork = nil
+        bleMinimalRebuildWork?.cancel()
+        bleMinimalRebuildWork = nil
+        bleConfigRestartTries = 0
         if let observer = bleConfigObserver {
             NotificationCenter.default.removeObserver(observer)
             bleConfigObserver = nil
@@ -1411,8 +1494,8 @@ final class PhoneModel: ObservableObject {
         bleReconnectTimer = nil
         if bleTapInstalled, let engine = bleEngine {
             engine.inputNode.removeTap(onBus: 0)
-            bleTapInstalled = false
         }
+        bleTapInstalled = false
         bleLastTapAt = nil
         bleHfpZeroSince = nil
         bleScoMapsApplied = false
@@ -1599,8 +1682,8 @@ final class PhoneModel: ObservableObject {
                 reapplyBleMaps("active")
                 _ = RelayLinkManager.shared.hfSco()
                 appendLog("BLE active: keeping audio engine, requested SCO")
-            } else if bleRestarting {
-                appendLog("BLE active while audio engine restart pending; SCO will follow")
+            } else if bleRestarting || bleEngineStarting {
+                appendLog("BLE active while audio engine start pending; SCO will follow")
             } else {
                 configureBleAudio()
             }
