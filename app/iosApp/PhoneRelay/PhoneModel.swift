@@ -405,6 +405,11 @@ final class PhoneModel: ObservableObject {
     private var bleEngineStarting = false
     private var bleLinkDownSince: Date?
     private var bleNoHfpHoldSince: Date?
+    /// Keep retired AVAudioEngine/Player objects alive briefly and release
+    /// them on the main thread. Letting the last AVAudioPlayerNode reference
+    /// drop inside AVFAudio's RealtimeMessenger queue crashes in StopImpl()
+    /// (dispatch_sync on the queue already owned by the current thread).
+    private var bleRetiredAudio: [(engine: AVAudioEngine, player: AVAudioPlayerNode?)] = []
     private var bleEngineStartGeneration = 0
     private var bleConfigRestartWork: DispatchWorkItem?
     private var bleMinimalRebuildWork: DispatchWorkItem?
@@ -979,9 +984,12 @@ final class PhoneModel: ObservableObject {
                 if let startError {
                     if self.bleTapInstalled {
                         self.bleTapInstalled = false
-                        self.bleTeardownQueue.async {
+                        self.bleTeardownQueue.async { [weak self] in
                             withExtendedLifetime(player) {
                                 engine.inputNode.removeTap(onBus: 0)
+                            }
+                            DispatchQueue.main.async {
+                                self?.retireBleAudio(engine, player)
                             }
                         }
                     }
@@ -1138,8 +1146,8 @@ final class PhoneModel: ObservableObject {
         }
         let converter = AVAudioConverter(from: tapFormat, to: stereoFormat)
         bleTapLogged = 0
-        input.installTap(onBus: 0, bufferSize: 1024, format: tapFormat) { [weak self] buffer, _ in
-            guard let self, let converter else { return }
+        input.installTap(onBus: 0, bufferSize: 1024, format: tapFormat) { [weak self, weak player] buffer, _ in
+            guard let self, let converter, let player else { return }
             // Liveness must update on EVERY buffer: at 16 kHz HFP, 50 buffers is
             // ~3 s, which made the watchdog think the tap had died.
             self.bleLastTapAt = Date()
@@ -1429,7 +1437,7 @@ final class PhoneModel: ObservableObject {
             let availHFP = (session.availableInputs ?? []).contains { $0.portType == .bluetoothHFP }
             if !RelayLinkManager.shared.isReady, !routeHFP, !availHFP {
                 if bleNoHfpHoldSince == nil { bleNoHfpHoldSince = now }
-                if let since = bleNoHfpHoldSince, now.timeIntervalSince(since) > 4.0 {
+                if let since = bleNoHfpHoldSince, now.timeIntervalSince(since) > 3.0 {
                     appendLog("HFP/SCO closed while BLE down -> ending call UI")
                     _ = RelayLinkManager.shared.hangup()
                     resetCall()
@@ -1559,18 +1567,26 @@ final class PhoneModel: ObservableObject {
         bleConverter = nil
         bleStereoFormat = nil
         if let oldEngine {
-            bleTeardownQueue.async {
-                // Keep oldPlayer alive until after removeTap returns. Otherwise
-                // the tap block (which captures player) can drop the last
-                // reference inside AVFAudio's RealtimeMessenger queue, where
-                // ~AVAudioPlayerNode -> StopImpl() dispatch_syncs on that same
-                // queue and crashes with "dispatch_sync called on queue already
-                // owned by current thread".
+            bleTeardownQueue.async { [weak self] in
+                // Keep both objects alive through tap removal, then park them
+                // in bleRetiredAudio so their deallocation happens on the main
+                // thread, never inside AVFAudio's RealtimeMessenger queue.
                 withExtendedLifetime(oldPlayer) {
                     if hadTap { oldEngine.inputNode.removeTap(onBus: 0) }
                     oldEngine.stop()
                 }
+                DispatchQueue.main.async {
+                    self?.retireBleAudio(oldEngine, oldPlayer)
+                }
             }
+        }
+    }
+
+    private func retireBleAudio(_ engine: AVAudioEngine, _ player: AVAudioPlayerNode?) {
+        bleRetiredAudio.append((engine, player))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
+            guard let self, !self.bleRetiredAudio.isEmpty else { return }
+            self.bleRetiredAudio.removeFirst()
         }
     }
 
