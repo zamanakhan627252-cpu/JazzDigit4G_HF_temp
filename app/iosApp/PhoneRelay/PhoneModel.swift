@@ -411,10 +411,6 @@ final class PhoneModel: ObservableObject {
     private var bleMinimalEngine = false
     private var bleLastHfpProbe = Date.distantPast
     private var bleLastHfpState = ""
-    // Temporary audio routing diagnostics (app 230 test build only).
-    private var diagToneSource = -1
-    private var diagTonePhase: Double = 0
-    private var diagToneRan = false
     private var lanCallId: String?
     /// After tapping Accept, the SIM phone needs a moment to report conn=1.
     /// Until this passes, a "not in call" poll must not end the call.
@@ -901,14 +897,6 @@ final class PhoneModel: ObservableObject {
         appendLog("BLE ports in=" + session.currentRoute.inputs.map { "\($0.portType.rawValue)x\($0.channels?.count ?? -1)" }.joined(separator: ",")
             + " out=" + session.currentRoute.outputs.map { "\($0.portType.rawValue)x\($0.channels?.count ?? -1)" }.joined(separator: ",")
             + " hwInCh=\(hwInCh)")
-        for p in session.currentRoute.inputs {
-            let chs = (p.channels ?? []).map { "\($0.channelNumber):\($0.channelName):\($0.channelLabel)" }.joined(separator: "|")
-            appendLog("BLE inPort type=\(p.portType.rawValue) name=\(p.portName) uid=\(p.uid) ch=\(chs)")
-        }
-        for p in session.currentRoute.outputs {
-            let chs = (p.channels ?? []).map { "\($0.channelNumber):\($0.channelName):\($0.channelLabel)" }.joined(separator: "|")
-            appendLog("BLE outPort type=\(p.portType.rawValue) name=\(p.portName) uid=\(p.uid) ch=\(chs)")
-        }
 
         // ---- INPUT: [built-in mic, HFP] ----
         guard let inMap = bleInputMap(hardwareChannels: hwInCh) else {
@@ -1135,29 +1123,6 @@ final class PhoneModel: ObservableObject {
                     self.noteBleHfpLevel(r1)
                 }
             }
-            if self.diagToneSource >= 0, let data = buffer.floatChannelData {
-                let n = Int(buffer.frameLength)
-                let sr = Double(buffer.format.sampleRate)
-                let w = 2.0 * Double.pi * 1000.0 / sr
-                let coeff = 2.0 * cos(w)
-                func goertzel(_ x: UnsafePointer<Float>) -> Float {
-                    var s1 = 0.0, s2 = 0.0
-                    var i = 0
-                    while i < n {
-                        let s0 = Double(x[i]) + coeff * s1 - s2
-                        s2 = s1
-                        s1 = s0
-                        i += 1
-                    }
-                    let p = s1 * s1 + s2 * s2 - coeff * s1 * s2
-                    return Float(2.0 * sqrt(max(p, 0.0)) / Double(max(n, 1)))
-                }
-                let g0 = goertzel(data[0])
-                let g1 = buffer.format.channelCount > 1 ? goertzel(data[1]) : 0
-                DispatchQueue.main.async {
-                    self.appendLog("DIAG tone src=\(self.diagToneSource) 1k ch0=\(String(format: "%.4f", g0)) ch1=\(String(format: "%.4f", g1))")
-                }
-            }
             self.bleTapLogged += 1
 
             if buffer.format.sampleRate == stereoFormat.sampleRate {
@@ -1361,21 +1326,6 @@ final class PhoneModel: ObservableObject {
               let s = src.floatChannelData, let d = out.floatChannelData else { return }
         out.frameLength = src.frameLength
         let n = Int(src.frameLength)
-        if self.diagToneSource >= 0 {
-            let srcSel = self.diagToneSource
-            let inc = 2.0 * Double.pi * 1000.0 / format.sampleRate
-            var ph = self.diagTonePhase
-            for i in 0..<n {
-                let v = Float(sin(ph) * 0.35)
-                ph += inc
-                if ph >= 2.0 * Double.pi { ph -= 2.0 * Double.pi }
-                d[0][i] = srcSel == 0 ? v : 0
-                d[1][i] = srcSel == 1 ? v : 0
-            }
-            self.diagTonePhase = ph
-            player.scheduleBuffer(out)
-            return
-        }
         let hasFar = src.format.channelCount > 1
         for i in 0..<n {
             d[0][i] = s[0][i]
@@ -1436,10 +1386,6 @@ final class PhoneModel: ObservableObject {
             if !bleScoMapsApplied {
                 bleScoMapsApplied = true
                 reapplyBleMaps("sco-active")
-                if !diagToneRan {
-                    diagToneRan = true
-                    runAudioDiagnostics()
-                }
             }
             // Set the volume bar once, only after the SCO is up, so it cannot
             // interfere with the SCO setup.
@@ -1475,42 +1421,6 @@ final class PhoneModel: ObservableObject {
         if let last = bleLastTapAt, now.timeIntervalSince(last) > 4.0 {
             recoverBleAudio("no input frames for \(Int(now.timeIntervalSince(last)))s")
             return
-        }
-    }
-
-    /// Temporary app-230 diagnostic: drive a 1 kHz tone through one player
-    /// source at a time with known output maps and measure which input tap
-    /// channel hears the built-in earpiece acoustically.
-    private func runAudioDiagnostics() {
-        guard let engine = bleEngine, let au = engine.outputNode.audioUnit else {
-            appendLog("DIAG skipped: no engine")
-            return
-        }
-        let outCh = auChannels(au, scope: kAudioUnitScope_Output, bus: 0)
-        appendLog("DIAG start outCh=\(outCh) inCh=\(auChannels(au, scope: kAudioUnitScope_Input, bus: 0))")
-        guard outCh >= 4 else { appendLog("DIAG skipped: outCh<\(outCh)") ; return }
-        let mapBuiltIn3: [Int32] = [-1, -1, -1, 1]
-        setBleOutputMap(au, mapBuiltIn3, reason: "diag-builtin3")
-        engine.outputNode.auAudioUnit.channelMap = mapBuiltIn3.map { NSNumber(value: $0) }
-        appendLog("DIAG phase1 map=\(mapBuiltIn3) tone source1 -> built-in ch3")
-        diagTonePhase = 0
-        diagToneSource = 1
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            guard let self else { return }
-            self.diagToneSource = -1
-            self.reapplyBleMaps("diag-phase1-end")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                guard let self else { return }
-                self.diagTonePhase = 0
-                self.diagToneSource = 0
-                self.appendLog("DIAG phase2 map=normal tone source0 -> HFP only")
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                    guard let self else { return }
-                    self.diagToneSource = -1
-                    self.reapplyBleMaps("diag-phase2-end")
-                    self.appendLog("DIAG done")
-                }
-            }
         }
     }
 
@@ -1568,7 +1478,6 @@ final class PhoneModel: ObservableObject {
         bleLastTapAt = nil
         bleHfpZeroSince = nil
         bleScoMapsApplied = false
-        diagToneSource = -1
         bleEngine?.stop()
         bleEngine = nil
         blePlayer = nil
@@ -1614,8 +1523,6 @@ final class PhoneModel: ObservableObject {
         bleHfpZeroSince = nil
         bleAudioSeenAt = nil
         bleScoMapsApplied = false
-        diagToneRan = false
-        diagToneSource = -1
         bleVolumeSetForCall = false
         callKitAudioActive = false
         pendingCallKitConnected = false
@@ -1672,8 +1579,6 @@ final class PhoneModel: ObservableObject {
         bleHfpZeroSince = nil
         bleAudioSeenAt = nil
         bleScoMapsApplied = false
-        diagToneRan = false
-        diagToneSource = -1
         bleVolumeSetForCall = false
         callKitAudioActive = false
         pendingCallKitConnected = false
