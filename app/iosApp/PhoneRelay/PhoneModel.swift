@@ -399,7 +399,11 @@ final class PhoneModel: ObservableObject {
     private var bleConfigObserver: NSObjectProtocol?
     private var bleLastConfigRestart: Date?
     private let bleAudioStartQueue = DispatchQueue(label: "com.labnexus.phonerelay.ble.audio-start", qos: .userInitiated)
+    /// Engine teardown (removeTap/stop) runs here, never on the main thread:
+    /// on iOS 27 AVAudioNodeTap::Uninitialize can block while HFP SCO is live.
+    private let bleTeardownQueue = DispatchQueue(label: "com.labnexus.phonerelay.ble.audio-teardown", qos: .utility)
     private var bleEngineStarting = false
+    private var bleLinkDownSince: Date?
     private var bleEngineStartGeneration = 0
     private var bleConfigRestartWork: DispatchWorkItem?
     private var bleMinimalRebuildWork: DispatchWorkItem?
@@ -973,8 +977,8 @@ final class PhoneModel: ObservableObject {
                 self.bleEngineStarting = false
                 if let startError {
                     if self.bleTapInstalled {
-                        engine.inputNode.removeTap(onBus: 0)
                         self.bleTapInstalled = false
+                        self.bleTeardownQueue.async { engine.inputNode.removeTap(onBus: 0) }
                     }
                     let prefix = minimal ? "BLE minimal engine failed: " : "BLE audio engine failed: "
                     self.appendLog(prefix + startError.localizedDescription)
@@ -1039,11 +1043,46 @@ final class PhoneModel: ObservableObject {
             }
             self.bleConfigRestartTries = 0
             self.bleLastConfigRestart = now
+            if hasHFP, !self.bleMinimalEngine, let engine = self.bleEngine {
+                self.appendLog("BLE engine configuration changed -> resuming engine (hfp=true)")
+                self.resumeBleEngine(engine, reason: "config-restart")
+                return
+            }
             self.appendLog("BLE engine configuration changed -> rebuilding for SCO (hfp=\(hasHFP))")
             self.restartBleAudio()
         }
         bleConfigRestartWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// Resume the existing engine after a temporary route/configuration blip
+    /// without removing its tap or tearing it down on the main thread.
+    private func resumeBleEngine(_ engine: AVAudioEngine, reason: String) {
+        guard bleEngine === engine, bleActive else { return }
+        if bleEngineStarting { return }
+        bleEngineStarting = true
+        bleEngineStartGeneration &+= 1
+        let gen = bleEngineStartGeneration
+        bleAudioStartQueue.async { [weak self] in
+            var startError: Error?
+            if !engine.isRunning {
+                do { try engine.start() } catch { startError = error }
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                guard gen == self.bleEngineStartGeneration, self.bleActive, self.bleEngine === engine else { return }
+                self.bleEngineStarting = false
+                if let startError {
+                    self.appendLog("BLE engine resume failed: \(startError.localizedDescription)")
+                    self.restartBleAudio()
+                    return
+                }
+                if let p = self.blePlayer, !p.isPlaying { p.play() }
+                self.reapplyBleMaps(on: engine, reason: reason)
+                self.bleLastTapAt = Date()
+                self.appendLog("BLE audio engine resumed (\(reason))")
+            }
+        }
     }
 
     /// Debounce the minimal-engine -> 4-channel rebuild when HFP appears.
@@ -1365,8 +1404,23 @@ final class PhoneModel: ObservableObject {
     }
 
     private func bleWatchdogTick() {
-        guard bleActive, callState.isInCall, bleEngine != nil, !bleEngineStarting else { return }
         let now = Date()
+        if bleActive, callState.isInCall {
+            if RelayLinkManager.shared.isReady {
+                bleLinkDownSince = nil
+            } else {
+                if bleLinkDownSince == nil { bleLinkDownSince = now }
+                let downFor = now.timeIntervalSince(bleLinkDownSince ?? now)
+                let audioStale = bleAudioSeenAt == nil || now.timeIntervalSince(bleAudioSeenAt ?? now) > 6.0
+                if !callState.isActive, downFor > 12.0, audioStale {
+                    appendLog("BLE down for \(Int(downFor))s with no call audio -> clearing stale calling UI")
+                    _ = RelayLinkManager.shared.hangup()
+                    resetCall()
+                    return
+                }
+            }
+        }
+        guard bleActive, callState.isInCall, bleEngine != nil, !bleEngineStarting else { return }
         // Third signal: if far-end audio is flowing, the call is genuinely up
         // even when the BLE control link is down. Promote the UI to active and
         // apply the saved system volume once. This prevents "Callingâ€¦" while
@@ -1471,18 +1525,22 @@ final class PhoneModel: ObservableObject {
         bleWatchdogTimer = nil
         bleReconnectTimer?.invalidate()
         bleReconnectTimer = nil
-        if bleTapInstalled, let engine = bleEngine {
-            engine.inputNode.removeTap(onBus: 0)
-        }
+        let oldEngine = bleEngine
+        let hadTap = bleTapInstalled
         bleTapInstalled = false
         bleLastTapAt = nil
         bleHfpZeroSince = nil
         bleScoMapsApplied = false
-        bleEngine?.stop()
         bleEngine = nil
         blePlayer = nil
         bleConverter = nil
         bleStereoFormat = nil
+        if let oldEngine {
+            bleTeardownQueue.async {
+                if hadTap { oldEngine.inputNode.removeTap(onBus: 0) }
+                oldEngine.stop()
+            }
+        }
     }
 
     /// Re-open the engine on a fresh route after a recovery. The normal flow
@@ -1522,6 +1580,7 @@ final class PhoneModel: ObservableObject {
         bleLastTapAt = nil
         bleHfpZeroSince = nil
         bleAudioSeenAt = nil
+        bleLinkDownSince = nil
         bleScoMapsApplied = false
         bleVolumeSetForCall = false
         callKitAudioActive = false
@@ -1578,6 +1637,7 @@ final class PhoneModel: ObservableObject {
         bleLastTapAt = nil
         bleHfpZeroSince = nil
         bleAudioSeenAt = nil
+        bleLinkDownSince = nil
         bleScoMapsApplied = false
         bleVolumeSetForCall = false
         callKitAudioActive = false
@@ -2135,6 +2195,7 @@ final class PhoneModel: ObservableObject {
         bleLastRecoveryAt = nil
         bleLastTapAt = nil
         bleHfpZeroSince = nil
+        bleLinkDownSince = nil
         stopBleEngine()
         if RelayLinkMode.current == .bluetooth {
             // Reconnect aggressively as soon as the call is over (and again when

@@ -436,7 +436,7 @@ final class BleLink: NSObject {
     private var connectTimeoutTimer: Timer?
     private var connectStartedAt: Date?
     private var fastAttachTimer: Timer?
-    private static let connectTimeout: TimeInterval = 20.0
+    private static let connectTimeout: TimeInterval = 10.0
     private var fastReconnectTimer: Timer?
     private var fastReconnectUntil = Date.distantPast
     private var forceResubscribe = false
