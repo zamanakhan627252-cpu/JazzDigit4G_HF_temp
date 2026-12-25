@@ -1201,28 +1201,17 @@ final class PhoneModel: ObservableObject {
     /// player stream.
     private func bleCrossbarMap(_ channels: Int) -> [Int32] {
         var map = [Int32](repeating: -1, count: channels)
-        // dualRoute's four global hardware output channels are ordered
-        // built-in pair first (0/1), then Bluetooth HFP pair (2/3).
-        // currentRoute.outputs lists the ports in a different order and its
-        // channelNumber is per-port, so neither can infer this global order.
-        // Using route order put the iPhone mic on the built-in speaker and the
-        // far end back into the HFP uplink (mic loopback, no call audio).
-        let builtInBase = 0
-        let hfpBase = 2
-        // HFP pair carries the iPhone mic (near end) to the Digit.
-        if hfpBase < channels { map[hfpBase] = 0 }
-        if hfpBase + 1 < channels { map[hfpBase + 1] = 0 }
-        // Built-in pair: rel=1 (global channel 3) is the calibrated earpiece on
-        // iPhone SE 2; rel=0 (channel 2) is the other built-in channel. In
-        // earpiece mode only the calibrated channel gets the far end; speaker
-        // mode feeds both built-in channels.
+        // Verified dualRoute global output order: HFP pair 0/1 first, built-in
+        // speaker pair 2/3 second. HFP carries the iPhone mic (source 0) to the
+        // Digit; built-in carries the far end (source 1).
+        if channels > 0 { map[0] = 0 }
+        if channels > 1 { map[1] = 0 }
         if isSpeaker {
-            if builtInBase < channels { map[builtInBase] = 1 }
-            if builtInBase + 1 < channels { map[builtInBase + 1] = 1 }
+            if channels > 2 { map[2] = 1 }
+            if channels > 3 { map[3] = 1 }
         } else {
-            let rel = (earpieceChannel == 2) ? 0 : 1
-            let ch = builtInBase + rel
-            if ch < channels { map[ch] = 1 }
+            let ch = (earpieceChannel == 2) ? 2 : 3
+            if channels > ch { map[ch] = 1 }
         }
         return map
     }
