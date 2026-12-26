@@ -1048,7 +1048,7 @@ extension BleLink: CBCentralManagerDelegate {
             prbleLog("pairing.repair exhausted -> waiting for user Bluetooth toggle/foreground")
             delegate?.bleLinkNeedsRepair(
                 self,
-                "Bluetooth pairing was reset. Turn iPhone Bluetooth off/on, then return to PhoneRelay."
+                message: "Bluetooth pairing was reset. Turn iPhone Bluetooth off/on, then return to PhoneRelay."
             )
             return
         }
@@ -1056,7 +1056,7 @@ extension BleLink: CBCentralManagerDelegate {
         central?.stopScan()
         central?.delegate = nil
         central = nil
-        delegate?.bleLinkNeedsRepair(self, "Bluetooth pairing was reset. Re-pairing with Digit…")
+        delegate?.bleLinkNeedsRepair(self, message: "Bluetooth pairing was reset. Re-pairing with Digit...")
         start()
     }
 
@@ -1077,7 +1077,7 @@ extension BleLink: CBCentralManagerDelegate {
                 } else {
                     delegate?.bleLinkNeedsRepair(
                         self,
-                        "Bluetooth pairing was reset. Open PhoneRelay to re-pair."
+                        message: "Bluetooth pairing was reset. Open PhoneRelay to re-pair."
                     )
                 }
                 return
