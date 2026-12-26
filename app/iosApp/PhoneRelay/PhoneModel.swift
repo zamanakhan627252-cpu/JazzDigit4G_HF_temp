@@ -398,6 +398,11 @@ final class PhoneModel: ObservableObject {
     private var bleAnswerRequestedLocally = false
     /// Debounce for duplicate dial taps that would otherwise start two calls.
     private var lastBleDialAt = Date.distantPast
+    /// Last authoritative STATE line from the Digit. During outgoing/active calls
+    /// the daemon re-sends DIALING/ACTIVE ~every 600 ms, so a silent control link
+    /// can be detected even when CoreBluetooth has not fired didDisconnect yet.
+    private var bleLastStateAt = Date.distantPast
+    private var bleLastForceRecycleAt = Date.distantPast
     private var bleScoMapsApplied = false
     private var callKitAudioActive = false
     private var pendingCallKitConnected = false
@@ -1434,6 +1439,17 @@ final class PhoneModel: ObservableObject {
         if bleActive, callState.isInCall {
             if RelayLinkManager.shared.isReady {
                 bleLinkDownSince = nil
+                // A silent BLE drop during a call can leave isReady=true for
+                // ~30 s. The Digit re-sends DIALING/ACTIVE every ~600 ms; if
+                // that authoritative heartbeat stops, recycle the LE link now
+                // so the fresh link delivers STATE ENDED promptly.
+                if !callState.isIncoming,
+                   now.timeIntervalSince(bleLastStateAt) > 3.5,
+                   now.timeIntervalSince(bleLastForceRecycleAt) > 5.0 {
+                    bleLastForceRecycleAt = now
+                    appendLog("BLE state heartbeat stale -> recycling control link")
+                    RelayLinkManager.shared.forceRecycle(reason: "state-heartbeat-stale")
+                }
             } else {
                 if bleLinkDownSince == nil { bleLinkDownSince = now }
                 let downFor = now.timeIntervalSince(bleLinkDownSince ?? now)
@@ -1662,6 +1678,8 @@ final class PhoneModel: ObservableObject {
         bleAudioSeenAt = nil
         bleHfpWasUpForCall = false
         bleAnswerRequestedLocally = false
+        bleLastStateAt = Date()
+        bleLastForceRecycleAt = Date()
         bleLinkDownSince = nil
         bleNoHfpHoldSince = nil
         bleScoMapsApplied = false
@@ -1724,6 +1742,8 @@ final class PhoneModel: ObservableObject {
         bleAudioSeenAt = nil
         bleHfpWasUpForCall = false
         bleAnswerRequestedLocally = false
+        bleLastStateAt = Date()
+        bleLastForceRecycleAt = Date()
         bleLinkDownSince = nil
         bleNoHfpHoldSince = nil
         bleScoMapsApplied = false
@@ -1769,6 +1789,7 @@ final class PhoneModel: ObservableObject {
 
     private func handleBleState(_ state: String) {
         guard bleActive else { return }
+        bleLastStateAt = Date()
         let number = bleCallNumber ?? callState.number ?? "Unknown"
         switch state {
         case "ACTIVE":
@@ -2308,6 +2329,7 @@ final class PhoneModel: ObservableObject {
         bleAudioSeenAt = nil
         bleHfpWasUpForCall = false
         bleAnswerRequestedLocally = false
+        bleLastStateAt = Date()
         bleLinkDownSince = nil
         bleNoHfpHoldSince = nil
         stopBleEngine()

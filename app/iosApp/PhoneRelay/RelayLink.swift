@@ -261,6 +261,14 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
     @discardableResult
     func hfSco() -> Bool { ble.sendLine("HFSCO") }
 
+    /// Force a fresh LE connection when the PhoneRelay <-> Digit control path
+    /// silently stops delivering frames (CoreBluetooth can keep reporting the
+    /// link as connected for ~30 s while STATE/ENDED are no longer delivered).
+    func forceRecycle(reason: String) {
+        prbleLog("manager.forceRecycle \(reason)")
+        ble.forceRecycle(reason)
+    }
+
     /// Begin the mutual attestation: a random nonce, base64-encoded.
     func beginAttestation() {
         var nonce = [UInt8]()
@@ -522,6 +530,18 @@ final class BleLink: NSObject {
         forceResubscribe = false
         delegate?.bleLink(self, ready: false)
         delegate?.bleLink(self, ready: true)
+    }
+
+    /// Cancel the current GATT connection so CoreBluetooth's didDisconnect path
+    /// reconnects immediately instead of waiting for its supervision timeout.
+    func forceRecycle(_ reason: String) {
+        prbleLog("link.forceRecycle \(reason) up=\(isUp) periph=\(peripheral?.state.rawValue ?? -1)")
+        lastRxAt = Date()
+        if let p = peripheral, p.state == .connected || p.state == .connecting {
+            central?.cancelPeripheralConnection(p)
+            return
+        }
+        if peripheral == nil { reconnect() }
     }
 
     func start() {
