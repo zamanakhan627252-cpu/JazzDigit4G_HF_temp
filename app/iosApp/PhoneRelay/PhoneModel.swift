@@ -390,6 +390,14 @@ final class PhoneModel: ObservableObject {
     /// third "call is really up" signal so the UI cannot stay on "Callingâ€¦"
     /// while the BLE control link is down.
     private var bleAudioSeenAt: Date?
+    /// True once the HFP/SCO route was seen up during this call, so a later
+    /// route disappearance means SCO closed even if the SLC stays connected.
+    private var bleHfpWasUpForCall = false
+    /// True when the user answered this incoming BLE call from the iPhone.
+    /// If STATE ACTIVE arrives while this is still false, Digit answered it.
+    private var bleAnswerRequestedLocally = false
+    /// Debounce for duplicate dial taps that would otherwise start two calls.
+    private var lastBleDialAt = Date.distantPast
     private var bleScoMapsApplied = false
     private var callKitAudioActive = false
     private var pendingCallKitConnected = false
@@ -856,6 +864,7 @@ final class PhoneModel: ObservableObject {
         try? session.setActive(true)
         appendLog("BLE local output: \(isSpeaker ? "speaker" : "earpiece ch \(earpieceChannel)")")
         let hasHFP = session.currentRoute.inputs.contains { $0.portType == .bluetoothHFP }
+        if hasHFP { bleHfpWasUpForCall = true }
         let avail = (session.availableInputs ?? []).map { $0.portType.rawValue }.joined(separator: ",")
         appendLog("BLE audio: \(CallKitDiagnostics.audioSessionDescription) hfp=\(hasHFP) availIn=[\(avail)]")
         bleAudioRetry = 0
@@ -867,7 +876,7 @@ final class PhoneModel: ObservableObject {
         // If the call is already ACTIVE and CallKit has activated audio, the
         // engine just started against the final route: request SCO now so the
         // first ACTIVE does not need to rebuild the engine.
-        if bleActive, callKitAudioActive, callState.isInCall, bleEngine != nil {
+        if bleActive, (callKitAudioActive || !usingCallKit), callState.isInCall, bleEngine != nil {
             reapplyBleMaps("configured")
             _ = RelayLinkManager.shared.hfSco()
             appendLog("BLE audio configured for call; requested SCO")
@@ -1020,7 +1029,7 @@ final class PhoneModel: ObservableObject {
                 self.bleLastTapAt = Date()
                 self.bleHfpZeroSince = nil
                 self.startBleWatchdog()
-                if self.bleActive, self.callKitAudioActive, self.callState.isInCall {
+                if self.bleActive, (self.callKitAudioActive || !self.usingCallKit), self.callState.isInCall {
                     self.reapplyBleMaps("configured")
                     _ = RelayLinkManager.shared.hfSco()
                     self.appendLog("BLE audio ready for call; requested SCO")
@@ -1037,7 +1046,7 @@ final class PhoneModel: ObservableObject {
         bleConfigRestartWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.bleActive, self.callState.isInCall else { return }
-            if self.bleEngineStarting {
+            if self.bleRestarting || self.bleEngineStarting {
                 self.scheduleBleConfigRestart(delay: 0.5)
                 return
             }
@@ -1103,6 +1112,10 @@ final class PhoneModel: ObservableObject {
         bleMinimalRebuildWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.bleActive, self.callState.isInCall, self.bleMinimalEngine else { return }
+            if self.bleRestarting || self.bleEngineStarting {
+                self.scheduleBleMinimalRebuild()
+                return
+            }
             let session = AVAudioSession.sharedInstance()
             let hasHFP = session.currentRoute.inputs.contains { $0.portType == .bluetoothHFP }
             let availHFP = (session.availableInputs ?? []).contains { $0.portType == .bluetoothHFP }
@@ -1434,10 +1447,16 @@ final class PhoneModel: ObservableObject {
             }
             let session = AVAudioSession.sharedInstance()
             let routeHFP = session.currentRoute.inputs.contains { $0.portType == .bluetoothHFP }
-            let availHFP = (session.availableInputs ?? []).contains { $0.portType == .bluetoothHFP }
-            if !RelayLinkManager.shared.isReady, !routeHFP, !availHFP {
+            if routeHFP { bleHfpWasUpForCall = true }
+            // The HFP SLC is now kept connected across call ends, so
+            // availableInputs can keep listing BluetoothHFP after SCO closes.
+            // Only treat this as "call ended" if the HFP/SCO route was actually
+            // up during this call and then disappeared. A call that never got
+            // HFP at all is handled by the BLE-down/no-audio watchdog above.
+            if !RelayLinkManager.shared.isReady, bleHfpWasUpForCall, !routeHFP {
                 if bleNoHfpHoldSince == nil { bleNoHfpHoldSince = now }
-                if let since = bleNoHfpHoldSince, now.timeIntervalSince(since) > 3.0 {
+                let grace: TimeInterval = callState.isActive ? 3.0 : 1.5
+                if let since = bleNoHfpHoldSince, now.timeIntervalSince(since) > grace {
                     appendLog("HFP/SCO closed while BLE down -> ending call UI")
                     _ = RelayLinkManager.shared.hangup()
                     resetCall()
@@ -1448,17 +1467,12 @@ final class PhoneModel: ObservableObject {
             }
         }
         guard bleActive, callState.isInCall, bleEngine != nil, !bleEngineStarting else { return }
-        // Third signal: if far-end audio is flowing, the call is genuinely up
-        // even when the BLE control link is down. Promote the UI to active and
-        // apply the saved system volume once. This prevents "Callingâ€¦" while
-        // audio is already heard.
         if let seen = bleAudioSeenAt, now.timeIntervalSince(seen) < 1.5 {
-            if !callState.isActive {
-                let num = bleCallNumber ?? callState.number ?? "Unknown"
-                appendLog("SCO audio flowing -> marking call active")
-                markActive(num)
-            }
-            reportCallKitConnectedIfPossible()
+            // Far-end SCO audio is a liveness signal only: it applies maps and
+            // volume once SCO is up, but NEVER marks the call active. Ringback
+            // or loopback can contain energy before the Digit answers; only an
+            // authoritative STATE ACTIVE or a local CallKit answer may promote
+            // the call to Connected.
             // Re-assert the crossbar map once the HFP SCO route is actually up,
             // even if STATE ACTIVE arrived earlier over BLE. Applying the map
             // before SCO can leave the dualRoute channel order swapped: the
@@ -1598,6 +1612,12 @@ final class PhoneModel: ObservableObject {
     private func restartBleAudio() {
         guard !bleRestarting else { return }
         bleRestarting = true
+        // One clean rebuild: cancel any other pending minimal/config restart
+        // so HFP appearing cannot trigger two stop/start cycles back-to-back.
+        bleConfigRestartWork?.cancel()
+        bleConfigRestartWork = nil
+        bleMinimalRebuildWork?.cancel()
+        bleMinimalRebuildWork = nil
         stopBleEngine()
         bleLastTapAt = Date()
         bleHfpZeroSince = nil
@@ -1610,6 +1630,19 @@ final class PhoneModel: ObservableObject {
     }
 
     private func placeBleCall(_ number: String) {
+        let now = Date()
+        // One user action = one relay call. A duplicate tap used to fire two
+        // DIAL frames ~26 ms apart, and the second CallKit start failed with
+        // "A call is already active" while starting a second audio engine.
+        guard !callState.isInCall, !bleActive, !lanActive, !callKit.hasActiveCall else {
+            appendLog("ignored duplicate Bluetooth dial \(number): call already in progress")
+            return
+        }
+        guard now.timeIntervalSince(lastBleDialAt) >= 0.5 else {
+            appendLog("ignored rapid duplicate Bluetooth dial \(number)")
+            return
+        }
+        lastBleDialAt = now
         hangupGeneration &+= 1
         self.number = number
         callState = .outgoing(number)
@@ -1627,6 +1660,8 @@ final class PhoneModel: ObservableObject {
         bleLastTapAt = nil
         bleHfpZeroSince = nil
         bleAudioSeenAt = nil
+        bleHfpWasUpForCall = false
+        bleAnswerRequestedLocally = false
         bleLinkDownSince = nil
         bleNoHfpHoldSince = nil
         bleScoMapsApplied = false
@@ -1687,6 +1722,8 @@ final class PhoneModel: ObservableObject {
         bleLastTapAt = nil
         bleHfpZeroSince = nil
         bleAudioSeenAt = nil
+        bleHfpWasUpForCall = false
+        bleAnswerRequestedLocally = false
         bleLinkDownSince = nil
         bleNoHfpHoldSince = nil
         bleScoMapsApplied = false
@@ -1735,25 +1772,44 @@ final class PhoneModel: ObservableObject {
         let number = bleCallNumber ?? callState.number ?? "Unknown"
         switch state {
         case "ACTIVE":
+            let wasIncoming = callState.isIncoming
+            let answeredElsewhere = wasIncoming && !bleAnswerRequestedLocally
+            if answeredElsewhere {
+                // Digit answered the incoming call locally. CallKit has no
+                // public API to answer an incoming call on the iPhone, so the
+                // ringing CallKit call can only be dismissed as answered
+                // elsewhere. Continue the active call in the in-app UI/audio.
+                appendLog("BLE active while incoming was not answered on iPhone -> answered elsewhere; stopping iPhone ring")
+                if usingCallKit || callKit.hasActiveCall {
+                    callKit.reportEnded(reason: .answeredElsewhere)
+                }
+                usingCallKit = false
+                callKitAudioActive = false
+                pendingCallKitConnected = false
+            }
             let wasActive = callState.isActive
             markActive(number)
             // Per-call volume: on the first ACTIVE, move the *system* volume
             // bar once to the saved level for this mode. Periodic re-asserts
             // must not override a volume the user changed mid-call.
-                if !wasActive {
+            if !wasActive {
                 let v = Float(isSpeaker ? speakerVolume : earpieceVolume)
                 appendLog("BLE volume: target \(Int((Double(v) * 100).rounded()))% (\(isSpeaker ? "speaker" : "earpiece"))")
             }
-            reportCallKitConnectedIfPossible()
-            if !callKitAudioActive {
+            if !answeredElsewhere {
+                reportCallKitConnectedIfPossible()
+            }
+            if usingCallKit && !callKitAudioActive {
                 // STATE ACTIVE can arrive from the Digit before CallKit has
                 // activated the audio session. Requesting SCO / applying maps
                 // now locks in the pre-activation dualRoute channel order
                 // (mic loops to the iPhone speaker). Wait for didActivate.
+                // The in-app path (usingCallKit=false) owns its own audio
+                // session activation and does not wait for CallKit.
                 appendLog("BLE active before CallKit audio activation; deferring SCO/maps")
                 break
             }
-            if wasActive {
+            if wasActive && !answeredElsewhere {
                 // Periodic STATE ACTIVE re-assert (self-heal after a dropped
                 // notify). Do not re-run the heavy map/tap/engine work on every
                 // re-send; reinstalling the tap every 5 s glitches the audio.
@@ -2164,11 +2220,14 @@ final class PhoneModel: ObservableObject {
 
         if bleActive {
             appendLog("answer \(number): Bluetooth")
+            bleAnswerRequestedLocally = true
             if callKit.hasActiveCall {
                 callKit.answerActiveCall()
             } else {
+                usingCallKit = false
                 _ = RelayLinkManager.shared.answer()
                 markActive(number)
+                configureBleAudio()
             }
             return
         }
@@ -2246,6 +2305,9 @@ final class PhoneModel: ObservableObject {
         bleLastRecoveryAt = nil
         bleLastTapAt = nil
         bleHfpZeroSince = nil
+        bleAudioSeenAt = nil
+        bleHfpWasUpForCall = false
+        bleAnswerRequestedLocally = false
         bleLinkDownSince = nil
         bleNoHfpHoldSince = nil
         stopBleEngine()
@@ -2620,6 +2682,7 @@ extension PhoneModel: CallKitManagerDelegate {
     func callKitDidRequestAnswer(callUUID: UUID) {
         appendLog("CallKit answer")
         if bleActive, case .incoming(let number) = callState {
+            bleAnswerRequestedLocally = true
             bleCallNumber = number
             _ = RelayLinkManager.shared.answer()
             markActive(number)
@@ -2672,6 +2735,14 @@ extension PhoneModel: CallKitManagerDelegate {
             lan.startAudio()
         }
         if bleActive {
+            guard usingCallKit else {
+                // In-app BLE calls (CallKit refused, or Digit answered an
+                // incoming call => answeredElsewhere) own their audio session.
+                // A late CallKit activation must not tear down their engine.
+                pendingCallKitConnected = false
+                appendLog("CallKit audio activation ignored for in-app BLE call")
+                return
+            }
             // The route is final now. Rebuilding the whole engine here (rather
             // than only reinstalling the tap) avoids the input I/O stalling at
             // activation, which previously left audio silent until the
