@@ -88,11 +88,14 @@ protocol RelayLinkDelegate: AnyObject {
     func relayLink(_ link: RelayLinkManager, line: String)
     /// Parsed attestation response (device id, public key, signature, cert).
     func relayLink(_ link: RelayLinkManager, attestation: [String])
+    /// Bluetooth pairing was lost; the link is doing a fresh scan/re-pair.
+    func relayLinkNeedsRepair(_ link: RelayLinkManager, message: String)
 }
 
 protocol BleLinkDelegate: AnyObject {
     func bleLink(_ link: BleLink, ready: Bool)
     func bleLink(_ link: BleLink, line: String)
+    func bleLinkNeedsRepair(_ link: BleLink, message: String)
 }
 
 // MARK: - Link manager
@@ -383,6 +386,10 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
         }
     }
 
+    func bleLinkNeedsRepair(_ link: BleLink, message: String) {
+        delegate?.relayLinkNeedsRepair(self, message: message)
+    }
+
     func bleLink(_ link: BleLink, line: String) {
         if line.hasPrefix("ATT ") {
             handleAttestation(line.split(separator: " ").map(String.init))
@@ -457,6 +464,9 @@ final class BleLink: NSObject {
     private var attemptGen = 0
     private var connectTimeouts = 0
     private var connectFailures = 0
+    private var needsRepair = false
+    private var repairAttempts = 0
+    private var lastCentralState: CBManagerState = .unknown
 
     @discardableResult
     private func nextGen() -> Int {
@@ -487,6 +497,22 @@ final class BleLink: NSObject {
     func appActivated() {
         guard central != nil else { start(); return }
         guard central?.state == .poweredOn else { return }
+        if needsRepair {
+            // Pairing was removed while we were away: run the fresh discovery/
+            // re-pair flow immediately now that the app is foregrounded.
+            repairAttempts = 0
+            prbleLog("pairing.repair foreground retry")
+            connectTimeoutTimer?.invalidate(); connectTimeoutTimer = nil
+            stopFastAttach()
+            stopFastReconnect()
+            central?.stopScan()
+            beginScan()
+            return
+        }
+        // Returning to the foreground after a suspension: always retry at once
+        // instead of inheriting a long background backoff.
+        connectFailures = 0
+        connectTimeouts = 0
         if isUp {
             // Foreground return after a long suspension: the Digit's idle
             // watchdog may have cleared its attested flag while the physical
@@ -605,6 +631,9 @@ final class BleLink: NSObject {
 
     func stop() {
         nextGen()
+        needsRepair = false
+        repairAttempts = 0
+        lastCentralState = .unknown
         heartbeat?.invalidate(); heartbeat = nil
         notifyRetryTimer?.invalidate(); notifyRetryTimer = nil
         connectTimeoutTimer?.invalidate(); connectTimeoutTimer = nil
@@ -849,16 +878,20 @@ final class BleLink: NSObject {
         if p.state != .connected {
             central?.connect(p, options: nil)
         }
-        // A pending CoreBluetooth connect produces no callback if iOS or the
-        // shared-link state drops it. Arm a bounded watchdog so a stuck
-        // .connecting handle recovers instead of requiring a force quit.
-        let timeout = BleLink.connectTimeout
-        let timer = Timer(timeInterval: timeout, repeats: false) { [weak self] _ in
-            self?.connectAttemptTimedOut(gen: gen)
+        // In the background leave the CoreBluetooth connect request pending:
+        // iOS can complete it and wake the app via state restoration when the
+        // Digit comes back in range. Only the foreground arms a connect timeout.
+        if UIApplication.shared.applicationState == .active {
+            let timeout = BleLink.connectTimeout
+            let timer = Timer(timeInterval: timeout, repeats: false) { [weak self] _ in
+                self?.connectAttemptTimedOut(gen: gen)
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            connectTimeoutTimer = timer
+            startFastAttach(gen: gen)
+        } else {
+            prbleLog("connect.pending in background")
         }
-        RunLoop.main.add(timer, forMode: .common)
-        connectTimeoutTimer = timer
-        startFastAttach(gen: gen)
     }
 
     private func resetStaleConnectingIfNeeded(maxAge: TimeInterval) -> Bool {
@@ -884,6 +917,10 @@ final class BleLink: NSObject {
         connectTimeoutTimer?.invalidate()
         connectTimeoutTimer = nil
         guard gen == attemptGen, !isUp else { return }
+        guard UIApplication.shared.applicationState == .active else {
+            prbleLog("connect.pending kept alive in background")
+            return
+        }
         guard let p = peripheral, p.state == .connecting else { return }
         if attachToConnected() { return }
         connectTimeouts += 1
@@ -979,17 +1016,84 @@ final class BleLink: NSObject {
 // MARK: - CBCentralManagerDelegate
 
 extension BleLink: CBCentralManagerDelegate {
+    private func isPeerRemovedPairingError(_ error: Error?) -> Bool {
+        guard let ns = error as NSError? else { return false }
+        return ns.domain == CBErrorDomain &&
+            ns.code == CBError.Code.peerRemovedPairingInformation.rawValue
+    }
+
+    /// iOS reports peerRemovedPairingInformation when the Digit no longer has
+    /// the BLE bond. Retrying the cached peripheral can never succeed: drop the
+    /// stale GATT state, forget the cached identifier, and do a fresh scan so a
+    /// new bonding exchange can happen.
+    private func beginPairingRepair(_ context: String) {
+        repairAttempts += 1
+        prbleLog("pairing.lost context=\(context) attempt=\(repairAttempts)")
+        needsRepair = true
+        nextGen()
+        connectTimeoutTimer?.invalidate(); connectTimeoutTimer = nil
+        connectStartedAt = nil
+        stopFastAttach()
+        stopFastReconnect()
+        notifyRetryTimer?.invalidate(); notifyRetryTimer = nil
+        if let p = peripheral {
+            peripheral = nil
+            rxChar = nil
+            txChar = nil
+            central?.cancelPeripheralConnection(p)
+        }
+        UserDefaults.standard.removeObject(forKey: BleLink.knownPeripheralKey)
+        delegate?.bleLink(self, ready: false)
+        if repairAttempts > 2 {
+            prbleLog("pairing.repair exhausted -> waiting for user Bluetooth toggle/foreground")
+            delegate?.bleLinkNeedsRepair(
+                self,
+                "Bluetooth pairing was reset. Turn iPhone Bluetooth off/on, then return to PhoneRelay."
+            )
+            return
+        }
+        heartbeat?.invalidate(); heartbeat = nil
+        central?.stopScan()
+        central?.delegate = nil
+        central = nil
+        delegate?.bleLinkNeedsRepair(self, "Bluetooth pairing was reset. Re-pairing with Digit…")
+        start()
+    }
+
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         prbleLog("central.state=\(central.state.rawValue)")
+        let prev = lastCentralState
+        lastCentralState = central.state
         switch central.state {
         case .poweredOn:
+            if needsRepair {
+                if prev == .poweredOff || prev == .unauthorized {
+                    repairAttempts = 0
+                }
+                if UIApplication.shared.applicationState == .active {
+                    central.stopScan()
+                    prbleLog("pairing.repair scan fresh")
+                    beginScan()
+                } else {
+                    delegate?.bleLinkNeedsRepair(
+                        self,
+                        "Bluetooth pairing was reset. Open PhoneRelay to re-pair."
+                    )
+                }
+                return
+            }
             reconnect()
-        case .poweredOff, .unauthorized, .unsupported: delegate?.bleLink(self, ready: false)
+        case .poweredOff, .unauthorized, .unsupported:
+            delegate?.bleLink(self, ready: false)
         default: break
         }
     }
 
     func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        if needsRepair {
+            prbleLog("restore.ignored during pairing repair")
+            return
+        }
         let restored = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] ?? []
         prbleLog("restore.count=\(restored.count)")
         guard let first = restored.first else {
@@ -1084,6 +1188,10 @@ extension BleLink: CBCentralManagerDelegate {
             prbleLog("disconnect.ignored stale id=\(peripheral.identifier.uuidString)")
             return
         }
+        if isPeerRemovedPairingError(error) {
+            beginPairingRepair("disconnect-pairing-removed")
+            return
+        }
         prbleLog("disconnected error=\(error?.localizedDescription ?? "none")")
         connectTimeoutTimer?.invalidate()
         connectTimeoutTimer = nil
@@ -1133,6 +1241,10 @@ extension BleLink: CBCentralManagerDelegate {
             return
         }
         prbleLog("connect.failed error=\(error?.localizedDescription ?? "none")")
+        if isPeerRemovedPairingError(error) {
+            beginPairingRepair("connect-failed-pairing-removed")
+            return
+        }
         connectTimeoutTimer?.invalidate()
         connectTimeoutTimer = nil
         connectStartedAt = nil
@@ -1145,6 +1257,14 @@ extension BleLink: CBCentralManagerDelegate {
         UserDefaults.standard.set(peripheral.identifier.uuidString,
                                   forKey: BleLink.knownPeripheralKey)
         connectFailures += 1
+        // In the background, keep a connect request pending so CoreBluetooth
+        // can wake the app when the Digit returns in range (a suspended app's
+        // retry timer otherwise never fires).
+        if UIApplication.shared.applicationState != .active {
+            prbleLog("connect.pending retry in background (failure \(connectFailures))")
+            connect(peripheral)
+            return
+        }
         let delay = min(pow(2.0, Double(max(0, connectFailures - 1))), 15.0)
         prbleLog("connect.retry in \(Int(delay))s (failure \(connectFailures))")
         let gen = nextGen()
@@ -1203,6 +1323,10 @@ extension BleLink: CBPeripheralDelegate {
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
         if let error {
+            if isPeerRemovedPairingError(error) {
+                beginPairingRepair("cccd-pairing-removed")
+                return
+            }
             // The protected CCCD makes iOS show its pairing prompt. The first
             // write fails, and the user may take a while to confirm, so keep
             // retrying for as long as the link stays connected.
@@ -1222,6 +1346,9 @@ extension BleLink: CBPeripheralDelegate {
             return
         }
         if characteristic.isNotifying {
+            if needsRepair { prbleLog("pairing.repair success") }
+            needsRepair = false
+            repairAttempts = 0
             forceResubscribe = false
             notifyRetries = 0
             lastRxAt = Date()

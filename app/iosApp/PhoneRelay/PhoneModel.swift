@@ -2933,8 +2933,16 @@ extension PhoneModel: CallKitManagerDelegate {
 // MARK: - Bluetooth relay delegate
 
 extension PhoneModel: RelayLinkDelegate {
+    func relayLinkNeedsRepair(_ link: RelayLinkManager, message: String) {
+        appendLog("BLE pairing: \(message)")
+        if lastError == nil || lastError?.contains("pairing") == true {
+            lastError = message
+        }
+    }
+
     func relayLink(_ link: RelayLinkManager, ready: Bool) {
         if ready {
+            if lastError?.contains("pairing") == true { lastError = nil }
             bleReconnectTimer?.invalidate()
             bleReconnectTimer = nil
             // If BLE dropped before HFSCO/SCO_ON could be exchanged, ask the
