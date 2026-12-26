@@ -592,6 +592,9 @@ final class BleLink: NSObject {
         )
         let hb = Timer(timeInterval: 20, repeats: true) { [weak self] _ in
             guard let self else { return }
+            // Repair is driven explicitly by foreground activation / Bluetooth
+            // state changes, never by the idle heartbeat.
+            if self.needsRepair { return }
             if self.isUp {
                 // The Digit sends PING every ~8 s. If nothing arrived for 15 s
                 // the physical link may still be up while the daemon dropped
@@ -1052,12 +1055,15 @@ extension BleLink: CBCentralManagerDelegate {
             )
             return
         }
-        heartbeat?.invalidate(); heartbeat = nil
-        central?.stopScan()
-        central?.delegate = nil
-        central = nil
         delegate?.bleLinkNeedsRepair(self, message: "Bluetooth pairing was reset. Re-pairing with Digit...")
-        start()
+        // Reuse the existing CBCentralManager: creating a second central from
+        // inside a CoreBluetooth callback reports state=unsupported on iOS 27.
+        if UIApplication.shared.applicationState == .active {
+            central?.stopScan()
+            beginScan()
+        } else {
+            delegate?.bleLinkNeedsRepair(self, message: "Bluetooth pairing was reset. Open PhoneRelay to re-pair.")
+        }
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
