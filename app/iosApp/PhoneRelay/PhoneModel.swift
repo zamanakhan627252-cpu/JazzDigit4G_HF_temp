@@ -390,6 +390,15 @@ final class PhoneModel: ObservableObject {
     /// third "call is really up" signal so the UI cannot stay on "Callingâ€¦"
     /// while the BLE control link is down.
     private var bleAudioSeenAt: Date?
+    /// Time of HFP-input energy that is NOT strongly correlated with the
+    /// built-in mic (i.e. real far-end audio, not iPhone mic loopback).
+    private var bleCleanFarAudioAt: Date?
+    /// Authoritative SCO state from the Digit (`STATE SCO_ON` / `SCO_OFF`).
+    private var bleScoConfirmed = false
+    /// Playback gate for the far-end HFP input (source 1). Remains false until
+    /// SCO is confirmed or clean far-end audio is detected, so mic loopback can
+    /// never be played into the iPhone speaker.
+    private var bleFarAudioAllowed = false
     /// True once the HFP/SCO route was seen up during this call, so a later
     /// route disappearance means SCO closed even if the SLC stays connected.
     private var bleHfpWasUpForCall = false
@@ -403,6 +412,8 @@ final class PhoneModel: ObservableObject {
     /// can be detected even when CoreBluetooth has not fired didDisconnect yet.
     private var bleLastStateAt = Date.distantPast
     private var bleLastForceRecycleAt = Date.distantPast
+    private var bleLayoutBadSince: Date?
+    private var bleLastLayoutRebuildAt = Date.distantPast
     private var bleScoMapsApplied = false
     private var callKitAudioActive = false
     private var pendingCallKitConnected = false
@@ -878,13 +889,71 @@ final class PhoneModel: ObservableObject {
         // hfp=true first deadlocks the route. When the HFP port appears, the
         // configuration observer rebuilds this into the 4-channel crossbar.
         startBleEngine()
-        // If the call is already ACTIVE and CallKit has activated audio, the
-        // engine just started against the final route: request SCO now so the
-        // first ACTIVE does not need to rebuild the engine.
+        // Request HFSCO only after the engine and 4ch route are actually ready.
         if bleActive, (callKitAudioActive || !usingCallKit), callState.isInCall, bleEngine != nil {
             reapplyBleMaps("configured")
-            _ = RelayLinkManager.shared.hfSco()
-            appendLog("BLE audio configured for call; requested SCO")
+            if !requestBleHfScoIfReady("configured") {
+                appendLog("BLE audio configured; waiting for valid 4ch HFP layout before HFSCO")
+            }
+        }
+    }
+
+    /// The crossbar is only valid for the 4-channel dualRoute layout that
+    /// contains BOTH built-in mic and BluetoothHFP input plus HFP+Speaker
+    /// output. Any 2-channel/partial route must never receive a channel map
+    /// (a [0,0] map would route the iPhone mic straight to the speaker).
+    private func bleRouteLayoutReady() -> Bool {
+        let session = AVAudioSession.sharedInstance()
+        let inputs = session.currentRoute.inputs
+        let outputs = session.currentRoute.outputs
+        guard inputs.contains(where: { $0.portType == .builtInMic }),
+              inputs.contains(where: { $0.portType == .bluetoothHFP }),
+              outputs.contains(where: { $0.portType == .bluetoothHFP }),
+              let engine = bleEngine else { return false }
+        let hwInCh = max(Int(engine.inputNode.inputFormat(forBus: 0).channelCount),
+                         session.maximumInputNumberOfChannels)
+        guard bleInputMap(hardwareChannels: hwInCh) != nil else { return false }
+        if let iau = engine.inputNode.audioUnit {
+            let inCh = auChannels(iau, scope: kAudioUnitScope_Input, bus: 1)
+            guard inCh == 2 else { return false }
+        }
+        guard let au = engine.outputNode.audioUnit else { return false }
+        let outCh = auChannels(au, scope: kAudioUnitScope_Output, bus: 0)
+        let playerCh = auChannels(au, scope: kAudioUnitScope_Input, bus: 0)
+        return outCh >= 4 && playerCh >= 2
+    }
+
+    @discardableResult
+    private func requestBleHfScoIfReady(_ reason: String) -> Bool {
+        guard bleActive, callState.isInCall, bleEngine != nil, !bleMinimalEngine,
+              bleRouteLayoutReady() else { return false }
+        let sent = RelayLinkManager.shared.hfSco()
+        if sent {
+            appendLog("HFSCO requested (\(reason))")
+        } else {
+            appendLog("HFSCO not sent (\(reason)): BLE link not ready")
+        }
+        return true
+    }
+
+    /// Called only after authoritative SCO_ON from the Digit or clean
+    /// uncorrelated far-end audio. Applies the 4ch crossbar and volume once.
+    private func activateBleScoAudio(_ reason: String) {
+        guard bleActive, callState.isInCall, bleEngine != nil, !bleMinimalEngine else { return }
+        guard bleRouteLayoutReady() else {
+            appendLog("BLE SCO audio (\(reason)) deferred: route layout is not 4ch mic+HFP")
+            return
+        }
+        bleFarAudioAllowed = true
+        if !bleScoMapsApplied {
+            bleScoMapsApplied = true
+            reapplyBleMaps(reason)
+        }
+        if !bleVolumeSetForCall {
+            bleVolumeSetForCall = true
+            let v = Float(isSpeaker ? speakerVolume : earpieceVolume)
+            SystemVolume.shared.set(v)
+            appendLog("BLE SCO audio confirmed (\(reason)) -> system volume \(Int((Double(v) * 100).rounded()))% (\(isSpeaker ? "speaker" : "earpiece"))")
         }
     }
 
@@ -1036,8 +1105,12 @@ final class PhoneModel: ObservableObject {
                 self.startBleWatchdog()
                 if self.bleActive, (self.callKitAudioActive || !self.usingCallKit), self.callState.isInCall {
                     self.reapplyBleMaps("configured")
-                    _ = RelayLinkManager.shared.hfSco()
-                    self.appendLog("BLE audio ready for call; requested SCO")
+                    if !self.requestBleHfScoIfReady("engine-ready") {
+                        self.appendLog("BLE audio engine ready but 4ch HFP layout not ready; waiting before HFSCO")
+                    }
+                    if self.bleScoConfirmed {
+                        self.activateBleScoAudio("engine-ready")
+                    }
                 }
             }
         }
@@ -1169,16 +1242,26 @@ final class PhoneModel: ObservableObject {
             // Liveness must update on EVERY buffer: at 16 kHz HFP, 50 buffers is
             // ~3 s, which made the watchdog think the tap had died.
             self.bleLastTapAt = Date()
-            // Far-end (SCO) activity, checked on every buffer. This is the third
-            // "call is up" signal, independent of the BLE control link.
+            // Far-end (SCO) activity, checked on every buffer. Correlate ch1
+            // (HFP input) with ch0 (built-in mic) so an iPhone mic loopback is
+            // not mistaken for real far-end audio.
             if buffer.format.channelCount > 1, let d = buffer.floatChannelData {
                 let n = Int(buffer.frameLength)
-                let step = max(1, n / 48)
-                var sum: Float = 0
+                let step = max(1, n / 96)
+                var sum1: Float = 0, a00: Float = 0, a11: Float = 0, a01: Float = 0
                 var cnt = 0
                 var j = 0
-                while j < n { sum += abs(d[1][j]); cnt += 1; j += step }
-                if cnt > 0, sum / Float(cnt) > 0.0025 { self.bleAudioSeenAt = Date() }
+                while j < n {
+                    let x = d[0][j], y = d[1][j]
+                    sum1 += abs(y); a00 += x * x; a11 += y * y; a01 += x * y
+                    cnt += 1; j += step
+                }
+                if cnt > 0, sum1 / Float(cnt) > 0.0025 {
+                    let now = Date()
+                    self.bleAudioSeenAt = now
+                    let corr = abs(a01) / (sqrt(a00 * a11) + 1e-12)
+                    if corr < 0.65 { self.bleCleanFarAudioAt = now }
+                }
             }
             if self.bleTapLogged % 50 == 0, let data = buffer.floatChannelData {
                 let n = Int(buffer.frameLength)
@@ -1306,9 +1389,11 @@ final class PhoneModel: ObservableObject {
     private func setBleOutputMap(_ au: AudioUnit, _ map: [Int32], reason: String) {
         // Hard guard: a map whose length does not match the unit's output
         // channel count corrupts the multichannel mixer (EXC_BAD_ACCESS).
+        // Also never touch a 2-channel partial route: only the verified 4ch
+        // dualRoute crossbar layout is safe.
         let outCh = auChannels(au, scope: kAudioUnitScope_Output, bus: 0)
-        guard outCh >= 2, map.count == outCh else {
-            appendLog("BLE outMap rejected \(reason): map=\(map.count) au=\(outCh)")
+        guard outCh >= 4, map.count == outCh else {
+            appendLog("BLE outMap rejected \(reason): map=\(map.count) au=\(outCh) (need 4ch dualRoute)")
             return
         }
         var setMap = map
@@ -1358,30 +1443,33 @@ final class PhoneModel: ObservableObject {
         let session = AVAudioSession.sharedInstance()
         let hwCh = max(Int(engine.inputNode.inputFormat(forBus: 0).channelCount),
                        session.maximumInputNumberOfChannels)
-        if let iau = engine.inputNode.audioUnit, let inMap = bleInputMap(hardwareChannels: hwCh) {
-            // Only apply when the map length matches the unit's actual input
-            // channels; a mismatched map null-derefs the multichannel mixer on
-            // the render thread (the incoming-call crash).
-            let inCh = auChannels(iau, scope: kAudioUnitScope_Input, bus: 1)
-            if inCh == inMap.count {
-                setBleInputMap(iau, inMap, reason: reason)
-            } else {
-                appendLog("BLE inMap skipped (\(reason)): map=\(inMap.count) au=\(inCh)")
-            }
+        // Validate the ENTIRE dualRoute layout before touching any channel map.
+        guard let iau = engine.inputNode.audioUnit,
+              let inMap = bleInputMap(hardwareChannels: hwCh) else {
+            appendLog("BLE maps blocked (\(reason)): 4ch mic+HFP layout missing (hfpIn=\(session.currentRoute.inputs.contains { $0.portType == .bluetoothHFP }))")
+            return
         }
-        if let au = engine.outputNode.audioUnit {
-            let outCh = auChannels(au, scope: kAudioUnitScope_Output, bus: 0)
-            let playerCh = auChannels(au, scope: kAudioUnitScope_Input, bus: 0)
-            if outCh >= 2 && playerCh >= 2 {
-                let map = bleCrossbarMap(outCh)
-                setBleOutputMap(au, map, reason: reason)
-                engine.outputNode.auAudioUnit.channelMap = map.map { NSNumber(value: $0) }
-                let auMap = engine.outputNode.auAudioUnit.channelMap?.map { $0.int32Value } ?? []
-                appendLog("BLE auMap \(reason) set=\(map) read=\(auMap)")
-            } else {
-                appendLog("BLE outMap skipped (\(reason)): out=\(outCh) in=\(playerCh)")
-            }
+        let inCh = auChannels(iau, scope: kAudioUnitScope_Input, bus: 1)
+        guard inCh == inMap.count else {
+            appendLog("BLE maps blocked (\(reason)): inMap=\(inMap.count) au=\(inCh)")
+            return
         }
+        guard let au = engine.outputNode.audioUnit else {
+            appendLog("BLE maps blocked (\(reason)): no output audio unit")
+            return
+        }
+        let outCh = auChannels(au, scope: kAudioUnitScope_Output, bus: 0)
+        let playerCh = auChannels(au, scope: kAudioUnitScope_Input, bus: 0)
+        guard outCh >= 4, playerCh >= 2 else {
+            appendLog("BLE maps blocked (\(reason)): out=\(outCh) in=\(playerCh) (need 4ch dualRoute)")
+            return
+        }
+        setBleInputMap(iau, inMap, reason: reason)
+        let map = bleCrossbarMap(outCh)
+        setBleOutputMap(au, map, reason: reason)
+        engine.outputNode.auAudioUnit.channelMap = map.map { NSNumber(value: $0) }
+        let auMap = engine.outputNode.auAudioUnit.channelMap?.map { $0.int32Value } ?? []
+        appendLog("BLE auMap \(reason) set=\(map) read=\(auMap)")
     }
 
     private func reapplyBleMaps(_ reason: String) {
@@ -1396,11 +1484,13 @@ final class PhoneModel: ObservableObject {
               let s = src.floatChannelData, let d = out.floatChannelData else { return }
         out.frameLength = src.frameLength
         let n = Int(src.frameLength)
-        let hasFar = src.format.channelCount > 1
+        let hasFar = src.format.channelCount > 1 && bleFarAudioAllowed
         for i in 0..<n {
             d[0][i] = s[0][i]
             // Unity: loudness is controlled by the real system volume bar
-            // (SystemVolume), not by a hidden digital gain.
+            // (SystemVolume), not by a hidden digital gain. Far-end stays muted
+            // until SCO is confirmed / clean far audio is detected: this blocks
+            // HFP mic loopback from ever reaching the iPhone speaker.
             d[1][i] = hasFar ? s[1][i] : 0
         }
         player.scheduleBuffer(out)
@@ -1483,29 +1573,40 @@ final class PhoneModel: ObservableObject {
             }
         }
         guard bleActive, callState.isInCall, bleEngine != nil, !bleEngineStarting else { return }
-        if let seen = bleAudioSeenAt, now.timeIntervalSince(seen) < 1.5 {
-            // Far-end SCO audio is a liveness signal only: it applies maps and
-            // volume once SCO is up, but NEVER marks the call active. Ringback
-            // or loopback can contain energy before the Digit answers; only an
-            // authoritative STATE ACTIVE or a local CallKit answer may promote
-            // the call to Connected.
-            // Re-assert the crossbar map once the HFP SCO route is actually up,
-            // even if STATE ACTIVE arrived earlier over BLE. Applying the map
-            // before SCO can leave the dualRoute channel order swapped: the
-            // iPhone mic then loops to its own speaker and the far end goes
-            // back into the HFP uplink (no audio heard on the iPhone).
-            if !bleScoMapsApplied {
-                bleScoMapsApplied = true
-                reapplyBleMaps("sco-active")
+        // A partial 2-channel route (e.g. stale/duplicate HFP connection) is
+        // never safe for the crossbar. Tear down and rebuild instead of leaving
+        // a layout where mic could reach the speaker.
+        if !bleMinimalEngine, bleEngine != nil, !bleRouteLayoutReady() {
+            if bleLayoutBadSince == nil {
+                bleLayoutBadSince = now
+                appendLog("BLE route layout is not 4ch mic+HFP -> waiting before playback")
+            } else if let since = bleLayoutBadSince,
+                      now.timeIntervalSince(since) > 1.5,
+                      now.timeIntervalSince(bleLastLayoutRebuildAt) > 5.0 {
+                bleLastLayoutRebuildAt = now
+                bleLayoutBadSince = nil
+                appendLog("BLE invalid route layout (not 4ch mic+HFP) -> rebuilding engine")
+                restartBleAudio()
+                return
             }
-            // Set the volume bar once, only after the SCO is up, so it cannot
-            // interfere with the SCO setup.
-            if !bleVolumeSetForCall {
-                bleVolumeSetForCall = true
-                let v = Float(isSpeaker ? speakerVolume : earpieceVolume)
-                SystemVolume.shared.set(v)
-                appendLog("SCO up -> system volume \(Int((Double(v) * 100).rounded()))% (\(isSpeaker ? "speaker" : "earpiece"))")
+        } else {
+            bleLayoutBadSince = nil
+        }
+        if bleScoConfirmed {
+            // Authoritative SCO_ON from the Digit (best signal).
+            if bleRouteLayoutReady() { activateBleScoAudio("sco-confirmed") }
+        } else if let clean = bleCleanFarAudioAt, now.timeIntervalSince(clean) < 1.5,
+                  bleRouteLayoutReady() {
+            // Fallback when BLE is down and SCO_ON cannot be delivered: only
+            // uncorrelated far-end energy plus a valid 4ch layout enables playback.
+            if !bleFarAudioAllowed {
+                appendLog("clean far-end audio detected -> enabling playback")
             }
+            activateBleScoAudio("clean-far-audio")
+        } else if let seen = bleAudioSeenAt, now.timeIntervalSince(seen) >= 1.5,
+                  bleFarAudioAllowed, !bleScoConfirmed {
+            bleFarAudioAllowed = false
+            appendLog("far-end audio stale -> muting iPhone speaker output")
         }
         if bleMinimalEngine {
             // The fallback minimal engine is only meant to bridge the gap until
@@ -1560,7 +1661,9 @@ final class PhoneModel: ObservableObject {
         // AVAudioNodeTap::Uninitialize deadlocks the main thread while HFP SCO
         // is live, which froze the whole app (and therefore CoreBluetooth) in
         // the middle of a call. Just re-request SCO and re-assert the maps.
-        _ = RelayLinkManager.shared.hfSco()
+        if !requestBleHfScoIfReady("recover") {
+            appendLog("BLE audio recover: waiting for valid 4ch HFP layout before HFSCO")
+        }
         reapplyBleMaps("recover")
     }
 
@@ -1676,10 +1779,14 @@ final class PhoneModel: ObservableObject {
         bleLastTapAt = nil
         bleHfpZeroSince = nil
         bleAudioSeenAt = nil
+        bleCleanFarAudioAt = nil
+        bleScoConfirmed = false
+        bleFarAudioAllowed = false
         bleHfpWasUpForCall = false
         bleAnswerRequestedLocally = false
         bleLastStateAt = Date()
         bleLastForceRecycleAt = Date()
+        bleLayoutBadSince = nil
         bleLinkDownSince = nil
         bleNoHfpHoldSince = nil
         bleScoMapsApplied = false
@@ -1701,8 +1808,8 @@ final class PhoneModel: ObservableObject {
         // A DIAL that actually went out supersedes a queued HANGUP from the
         // previous call; if the dial failed above, keep it queued.
         RelayLinkManager.shared.cancelPendingHangup()
-        _ = RelayLinkManager.shared.hfSco()
-        appendLog("HFSCO requested right after DIAL")
+        // Do NOT send HFSCO here: wait until CallKit/AVAudioEngine has finished
+        // starting on the final 4ch route (see finishBleEngineStart).
         // Show the iPhone call UI immediately. Audio setup (which can block for
         // several seconds) is deferred until CallKit activates the audio session,
         // so the Digit cannot connect before the iPhone UI/audio is ready.
@@ -1740,10 +1847,14 @@ final class PhoneModel: ObservableObject {
         bleLastTapAt = nil
         bleHfpZeroSince = nil
         bleAudioSeenAt = nil
+        bleCleanFarAudioAt = nil
+        bleScoConfirmed = false
+        bleFarAudioAllowed = false
         bleHfpWasUpForCall = false
         bleAnswerRequestedLocally = false
         bleLastStateAt = Date()
         bleLastForceRecycleAt = Date()
+        bleLayoutBadSince = nil
         bleLinkDownSince = nil
         bleNoHfpHoldSince = nil
         bleScoMapsApplied = false
@@ -1847,8 +1958,11 @@ final class PhoneModel: ObservableObject {
                 // 2026-12-17 13:34). The tap was already rebuilt with the HFP
                 // format when CallKit activated the audio session.
                 reapplyBleMaps("active")
-                _ = RelayLinkManager.shared.hfSco()
-                appendLog("BLE active: keeping audio engine, requested SCO")
+                if requestBleHfScoIfReady("active") {
+                    appendLog("BLE active: keeping audio engine, requested SCO")
+                } else {
+                    appendLog("BLE active: engine ready but waiting for valid 4ch HFP layout before HFSCO")
+                }
             } else if bleRestarting || bleEngineStarting {
                 appendLog("BLE active while audio engine start pending; SCO will follow")
             } else {
@@ -1858,6 +1972,16 @@ final class PhoneModel: ObservableObject {
             if !callState.isInCall { callState = .outgoing(number) }
         case "HELD":
             appendLog("Bluetooth call held")
+        case "SCO_ON":
+            bleScoConfirmed = true
+            bleScoMapsApplied = false
+            appendLog("Digit reports SCO UP")
+            activateBleScoAudio("sco-on")
+        case "SCO_OFF":
+            bleScoConfirmed = false
+            bleFarAudioAllowed = false
+            bleScoMapsApplied = false
+            appendLog("Digit reports SCO DOWN")
         case "ENDED":
             appendLog("Bluetooth call ended by the SIM phone")
             resetCall()
@@ -2327,9 +2451,14 @@ final class PhoneModel: ObservableObject {
         bleLastTapAt = nil
         bleHfpZeroSince = nil
         bleAudioSeenAt = nil
+        bleCleanFarAudioAt = nil
+        bleScoConfirmed = false
+        bleFarAudioAllowed = false
         bleHfpWasUpForCall = false
         bleAnswerRequestedLocally = false
         bleLastStateAt = Date()
+        bleLayoutBadSince = nil
+        bleLastLayoutRebuildAt = Date.distantPast
         bleLinkDownSince = nil
         bleNoHfpHoldSince = nil
         stopBleEngine()
@@ -2771,7 +2900,8 @@ extension PhoneModel: CallKitManagerDelegate {
             // watchdog rebuilt it ~10 s later.
             appendLog("BLE audio: rebuilding engine after CallKit activation")
             restartBleAudio()
-            _ = RelayLinkManager.shared.hfSco()
+            // HFSCO is sent by finishBleEngineStart only after AVAudioEngine is
+            // running on a validated 4ch mic+HFP route (never before ready).
             if pendingCallKitConnected, callState.isInCall {
                 pendingCallKitConnected = false
                 callKit.reportConnected()
@@ -2807,6 +2937,11 @@ extension PhoneModel: RelayLinkDelegate {
         if ready {
             bleReconnectTimer?.invalidate()
             bleReconnectTimer = nil
+            // If BLE dropped before HFSCO/SCO_ON could be exchanged, ask the
+            // Digit for SCO once the fresh link is ready and our route is valid.
+            if bleActive, callState.isInCall, bleEngine != nil, !bleScoConfirmed {
+                _ = requestBleHfScoIfReady("link-ready")
+            }
             return
         }
         // Never tear the call UI down just because the BLE link blipped. The
