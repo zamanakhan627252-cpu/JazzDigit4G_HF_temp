@@ -11,13 +11,6 @@ on:
         options:
           - Debug
           - Release
-  push:
-    branches:
-      - main
-    paths:
-      - "app/iosApp/**"
-      - ".github/workflows/ios-build.yml"
-
 permissions:
   contents: read
 
