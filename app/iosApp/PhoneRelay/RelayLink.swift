@@ -110,6 +110,10 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
     weak var delegate: RelayLinkDelegate?
     let ble = BleLink()
     var connectedPeripheralID: String? { ble.peripheralID }
+    /// Last inbound notification (PING/PONG/STATE/ATT). The call watchdog uses
+    /// this alongside the STATE timestamp so a quiet STATE stream on an
+    /// otherwise live link does not force a reconnect.
+    var lastInboundAt: Date { ble.lastInboundAt }
 
     /// Set once the Digit has verified us (we sent AUTHOK). Control commands
     /// must not be dropped while the link is momentarily down, or the call can
@@ -145,10 +149,11 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
     /// BLE control link is re-established immediately after SCO closes.
     func callEndedAndAudioStopped() {
         prbleLog("manager.callEndedAndAudioStopped ready=\(isReady) attested=\(isAttested) up=\(ble.isUp)")
-        // Call ended while the BLE link is down: on the next reconnect use the
-        // cached trusted device and skip the slow CHAL/ATT exchange. Bounded to
-        // this call-end reconnect only. The link is still bonded/encrypted.
-        if !ble.isUp && everAttested {
+        // After a call use the cached trusted device on the next reconnect and
+        // skip the slow CHAL/ATT exchange. Keep this window armed even if the
+        // link is still up now: during SCO teardown the link often drops a few
+        // seconds after the call UI closes. Bounded to this call-end window.
+        if everAttested {
             skipAttestUntil = Date().addingTimeInterval(120)
             prbleLog("attest.skip armed for call-end reconnect")
         }
@@ -451,7 +456,11 @@ final class BleLink: NSObject {
     private var connectTimeoutTimer: Timer?
     private var connectStartedAt: Date?
     private var fastAttachTimer: Timer?
-    private static let connectTimeout: TimeInterval = 10.0
+    /// Last received notification; updated on every inbound frame.
+    private(set) var lastInboundAt = Date.distantPast
+    /// A failed connect used to consume the full 10 s before rescanning. The
+    /// Digit accepts a valid connection in ~1 s; retry a fresh scan sooner.
+    private static let connectTimeout: TimeInterval = 3.5
     private var fastReconnectTimer: Timer?
     private var fastReconnectUntil = Date.distantPast
     private var forceResubscribe = false
@@ -654,10 +663,15 @@ final class BleLink: NSObject {
     /// (target < 1 s) instead of waiting for the 20 s heartbeat.
     func callEndedReconnectKick() {
         guard let central, central.state == .poweredOn else { return }
-        fastReconnectUntil = Date().addingTimeInterval(8)
+        // SCO teardown can drop the link several seconds after the call UI
+        // closes. Keep the fast (100 ms) reconnect loop armed for a window so
+        // a later drop still reconnects immediately instead of going through
+        // the slow normal scan/timeout path.
+        fastReconnectUntil = Date().addingTimeInterval(30)
         prbleLog("callEndedKick isUp=\(isUp) periph=\(peripheral?.state.rawValue ?? -1)")
         if isUp {
             if Date().timeIntervalSince(lastRxAt) > 5 { recoverStaleLink() }
+            startFastReconnectTimer()
             return
         }
         // An existing scan started during the call may be suppressed by 2.4 GHz
@@ -704,10 +718,9 @@ final class BleLink: NSObject {
                 self.stopFastReconnect()
                 return
             }
-            if self.isUp {
-                self.stopFastReconnect()
-                return
-            }
+            // Stay armed while the link is up: a post-call SCO teardown can
+            // disconnect it a few seconds later, inside this window.
+            if self.isUp { return }
             if self.attachToConnected() {
                 self.stopFastReconnect()
                 return
@@ -1218,6 +1231,11 @@ extension BleLink: CBCentralManagerDelegate {
         delegate?.bleLink(self, ready: false)
         let gen = nextGen()
         if UIApplication.shared.applicationState == .active {
+            if Date() < fastReconnectUntil {
+                prbleLog("disconnect in fast window -> fast reconnect")
+                startFastReconnectTimer()
+                return
+            }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
                 guard let self, gen == self.attemptGen, !self.isUp else { return }
                 self.reconnect()
@@ -1280,6 +1298,10 @@ extension BleLink: CBCentralManagerDelegate {
         if UIApplication.shared.applicationState != .active {
             prbleLog("connect.pending retry in background (failure \(connectFailures))")
             connect(peripheral)
+            return
+        }
+        if Date() < fastReconnectUntil {
+            startFastReconnectTimer()
             return
         }
         let delay = min(pow(2.0, Double(max(0, connectFailures - 1))), 15.0)
@@ -1396,6 +1418,7 @@ extension BleLink: CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         guard characteristic.uuid == BleLink.txUUID, let data = characteristic.value, !data.isEmpty else { return }
         lastRxAt = Date()
+        lastInboundAt = lastRxAt
         feed(data)
     }
 }

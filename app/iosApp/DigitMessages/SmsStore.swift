@@ -65,6 +65,13 @@ final class SmsStore: ObservableObject {
     private var syncReceived = 0
     private var pagesLeft = 0
     private static let pageSize = 50
+    /// Auto-sync after a reconnect is deliberately small and stops as soon as a
+    /// page contains only messages already archived locally. A full-page BLE
+    /// burst blocks the Digit daemon for seconds; pulling the entire history on
+    /// every reconnect kept it busy for minutes and starved STATE/PING/PONG.
+    private static let autoPageSize = 10
+    private var syncAuto = false
+    private var syncPageSize = SmsStore.pageSize
     /// While a reconnect sync is running, only newly arrived messages after the
     /// previous connection time are posted as notifications (not the whole
     /// historical inbox on first launch).
@@ -254,10 +261,10 @@ final class SmsStore: ObservableObject {
 
     /// Fetch the SIM list and page through every message the SIM phone holds.
     func syncFromDigit() {
-        startSync(notifySince: nil)
+        startSync(notifySince: nil, auto: false)
     }
 
-    private func startSync(notifySince: Date?) {
+    private func startSync(notifySince: Date?, auto: Bool) {
         guard !syncing else { return }
         guard transportReady, transportAttested else {
             notice = "Connect to the SIM phone first"
@@ -267,13 +274,22 @@ final class SmsStore: ObservableObject {
         notice = nil
         syncOffset = 0
         syncReceived = 0
+        syncAuto = auto
+        syncPageSize = auto ? SmsStore.autoPageSize : SmsStore.pageSize
         syncNotifySince = notifySince
         enqueue("SIMS")
         requestNextPage()
     }
 
     private func requestNextPage() {
-        enqueue("LIST \(syncOffset) \(SmsStore.pageSize)")
+        enqueue("LIST \(syncOffset) \(syncPageSize)")
+    }
+
+    private func scheduleNextAutoPage() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            guard let self, self.syncing, self.syncAuto else { return }
+            self.requestNextPage()
+        }
     }
 
     func send(to: String, body: String) {
@@ -367,11 +383,22 @@ final class SmsStore: ObservableObject {
                 notice = "SIM phone: \(err)"
                 syncing = false
             } else {
-                mergeFromDigit(page, notifySince: syncNotifySince)
+                let knownIDs = Set(messages.map(\.id))
+                let added = mergeFromDigit(page, notifySince: syncNotifySince)
+                let hasNew = added.contains { !knownIDs.contains($0.id) }
                 syncReceived += page.count
                 syncOffset += page.count
-                if syncing && !page.isEmpty &&
-                    (page.count >= SmsStore.pageSize || envelope.more == true) {
+                let hasMore = !page.isEmpty &&
+                    (page.count >= syncPageSize || envelope.more == true)
+                if syncAuto {
+                    // Stop at the first page with no new messages: the archive
+                    // is caught up and older pages are already stored locally.
+                    if syncing && hasMore && hasNew {
+                        scheduleNextAutoPage()
+                    } else {
+                        finishSync()
+                    }
+                } else if syncing && hasMore {
                     requestNextPage()
                 } else {
                     finishSync()
@@ -482,6 +509,8 @@ final class SmsStore: ObservableObject {
         lastSyncAt = Date()
         pagesLeft = 0
         syncNotifySince = nil
+        syncAuto = false
+        syncPageSize = SmsStore.pageSize
         notice = syncReceived > 0 ? "Synced \(syncReceived) message\(syncReceived == 1 ? "" : "s")" : "Already up to date"
     }
 }
@@ -514,7 +543,7 @@ extension SmsStore: DigitBleLinkDelegate {
         // Pull missed SMS after every reconnect (the Digit pushes recv once,
         // so an event sent while the BLE link was down would otherwise be lost).
         // Notify only messages newer than the previous successful connection.
-        startSync(notifySince: previous == .distantPast ? nil : previous)
+        startSync(notifySince: previous == .distantPast ? nil : previous, auto: true)
     }
 
     func digitLink(_ link: DigitBleLink, line: String) {

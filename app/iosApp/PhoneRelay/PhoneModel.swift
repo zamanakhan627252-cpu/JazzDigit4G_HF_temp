@@ -443,6 +443,11 @@ final class PhoneModel: ObservableObject {
     /// did not yet expose a BluetoothHFP route. The watchdog polls the route
     /// and rebuilds into the 4-ch dualRoute crossbar once HFP appears.
     private var bleMinimalEngine = false
+    /// Whether the active output route includes the Bluetooth HFP pair. The
+    /// crossbar sends iPhone mic audio only to that pair; when HFP disappears
+    /// (route collapses to Speaker only) both sources must stay silent or the
+    /// uplink mic is played back through the iPhone speaker.
+    private var bleOutputHasHFP = false
     private var bleLastHfpProbe = Date.distantPast
     private var bleLastHfpState = ""
     private var lanCallId: String?
@@ -880,6 +885,7 @@ final class PhoneModel: ObservableObject {
         try? session.setActive(true)
         appendLog("BLE local output: \(isSpeaker ? "speaker" : "earpiece ch \(earpieceChannel)")")
         let hasHFP = session.currentRoute.inputs.contains { $0.portType == .bluetoothHFP }
+        bleOutputHasHFP = session.currentRoute.outputs.contains { $0.portType == .bluetoothHFP }
         if hasHFP { bleHfpWasUpForCall = true }
         let avail = (session.availableInputs ?? []).map { $0.portType.rawValue }.joined(separator: ",")
         appendLog("BLE audio: \(CallKitDiagnostics.audioSessionDescription) hfp=\(hasHFP) availIn=[\(avail)]")
@@ -1484,9 +1490,14 @@ final class PhoneModel: ObservableObject {
               let s = src.floatChannelData, let d = out.floatChannelData else { return }
         out.frameLength = src.frameLength
         let n = Int(src.frameLength)
-        let hasFar = src.format.channelCount > 1 && bleFarAudioAllowed
+        // Only the 4-ch dualRoute crossbar has a separate HFP pair for the
+        // uplink mic. In the 2-ch minimal engine (or after HFP drops out) the
+        // player feeds the built-in speaker directly: output must be silent,
+        // not the iPhone mic.
+        let outputAllowed = bleOutputHasHFP && !bleMinimalEngine
+        let hasFar = src.format.channelCount > 1 && bleFarAudioAllowed && outputAllowed
         for i in 0..<n {
-            d[0][i] = s[0][i]
+            d[0][i] = outputAllowed ? s[0][i] : 0
             // Unity: loudness is controlled by the real system volume bar
             // (SystemVolume), not by a hidden digital gain. Far-end stays muted
             // until SCO is confirmed / clean far audio is detected: this blocks
@@ -1531,11 +1542,14 @@ final class PhoneModel: ObservableObject {
                 bleLinkDownSince = nil
                 // A silent BLE drop during a call can leave isReady=true for
                 // ~30 s. The Digit re-sends DIALING/ACTIVE every ~600 ms; if
-                // that authoritative heartbeat stops, recycle the LE link now
-                // so the fresh link delivers STATE ENDED promptly.
+                // that authoritative heartbeat stops *and* no other inbound
+                // frame/pong arrives, recycle the LE link. Allow a wider grace
+                // because a shared-link SMS page can delay one STATE frame.
+                let inboundSilent = now.timeIntervalSince(RelayLinkManager.shared.lastInboundAt) > 12.0
                 if !callState.isIncoming,
-                   now.timeIntervalSince(bleLastStateAt) > 3.5,
-                   now.timeIntervalSince(bleLastForceRecycleAt) > 5.0 {
+                   now.timeIntervalSince(bleLastStateAt) > 6.0,
+                   inboundSilent,
+                   now.timeIntervalSince(bleLastForceRecycleAt) > 8.0 {
                     bleLastForceRecycleAt = now
                     appendLog("BLE state heartbeat stale -> recycling control link")
                     RelayLinkManager.shared.forceRecycle(reason: "state-heartbeat-stale")
@@ -1553,6 +1567,8 @@ final class PhoneModel: ObservableObject {
             }
             let session = AVAudioSession.sharedInstance()
             let routeHFP = session.currentRoute.inputs.contains { $0.portType == .bluetoothHFP }
+            bleOutputHasHFP = session.currentRoute.outputs.contains { $0.portType == .bluetoothHFP }
+            if !bleOutputHasHFP { bleFarAudioAllowed = false }
             if routeHFP { bleHfpWasUpForCall = true }
             // The HFP SLC is now kept connected across call ends, so
             // availableInputs can keep listing BluetoothHFP after SCO closes.
@@ -2943,6 +2959,11 @@ extension PhoneModel: RelayLinkDelegate {
     func relayLink(_ link: RelayLinkManager, ready: Bool) {
         if ready {
             if lastError?.contains("pairing") == true { lastError = nil }
+            // A fresh link has not delivered STATE yet: start the watchdog
+            // from now instead of the pre-drop timestamp, or the first tick
+            // can recycle the link that just came up.
+            bleLastStateAt = Date()
+            bleLastForceRecycleAt = Date()
             bleReconnectTimer?.invalidate()
             bleReconnectTimer = nil
             // If BLE dropped before HFSCO/SCO_ON could be exchanged, ask the
