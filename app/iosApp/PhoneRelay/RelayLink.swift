@@ -1067,6 +1067,10 @@ extension BleLink: CBCentralManagerDelegate {
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        // CoreBluetooth can invoke this during CBCentralManager init, before
+        // start() has stored the instance; keep a reference so reconnect()
+        // works immediately on the state-restoration launch path.
+        if self.central == nil { self.central = central }
         prbleLog("central.state=\(central.state.rawValue)")
         let prev = lastCentralState
         lastCentralState = central.state
@@ -1096,6 +1100,7 @@ extension BleLink: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        if self.central == nil { self.central = central }
         if needsRepair {
             prbleLog("restore.ignored during pairing repair")
             return
@@ -1212,9 +1217,15 @@ extension BleLink: CBCentralManagerDelegate {
         self.peripheral = nil
         delegate?.bleLink(self, ready: false)
         let gen = nextGen()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-            guard let self, gen == self.attemptGen, !self.isUp else { return }
-            self.reconnect()
+        if UIApplication.shared.applicationState == .active {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                guard let self, gen == self.attemptGen, !self.isUp else { return }
+                self.reconnect()
+            }
+        } else {
+            // In the background, arm the pending connect synchronously; a
+            // delayed main-queue block may never run once iOS suspends us.
+            reconnect()
         }
         // If the direct reconnect does not take (address rotated), rescan.
         // In the background keep the pending connect alive instead: iOS cannot

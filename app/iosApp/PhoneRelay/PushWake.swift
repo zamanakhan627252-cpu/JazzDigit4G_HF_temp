@@ -6,6 +6,11 @@ final class PhoneRelayAppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         application.registerForRemoteNotifications()
+        // Start the CoreBluetooth central in the earliest launch callback so
+        // iOS can deliver willRestoreState for a background BLE relaunch.
+        if RelayLinkMode.current == .bluetooth {
+            RelayLinkManager.shared.start()
+        }
         return true
     }
 

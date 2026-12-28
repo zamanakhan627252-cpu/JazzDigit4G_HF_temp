@@ -65,6 +65,18 @@ final class SmsStore: ObservableObject {
     private var syncReceived = 0
     private var pagesLeft = 0
     private static let pageSize = 50
+    /// While a reconnect sync is running, only newly arrived messages after the
+    /// previous connection time are posted as notifications (not the whole
+    /// historical inbox on first launch).
+    private var syncNotifySince: Date?
+
+    private var lastLinkUpAt: Date {
+        get {
+            let t = UserDefaults.standard.double(forKey: "dm.lastLinkUpAt")
+            return t > 0 ? Date(timeIntervalSince1970: t) : .distantPast
+        }
+        set { UserDefaults.standard.set(newValue.timeIntervalSince1970, forKey: "dm.lastLinkUpAt") }
+    }
 
     // Tombstones: ids deleted on this phone, so a later sync does not bring
     // them back. Nothing is sent to the Digit for a local delete.
@@ -95,6 +107,11 @@ final class SmsStore: ObservableObject {
             guard let self, line.hasPrefix("SMS ") else { return }
             self.handle(line: line)
         }
+        // Instantiate the CBCentralManager in the launch path (including a
+        // background CoreBluetooth state-restoration launch), not only when
+        // the view appears. Otherwise iOS can suspend the app without a live
+        // central and no background reconnect or recv notification wakes it.
+        if linkMode == .bluetooth { link.start() }
     }
 
     private var transportReady: Bool {
@@ -237,6 +254,10 @@ final class SmsStore: ObservableObject {
 
     /// Fetch the SIM list and page through every message the SIM phone holds.
     func syncFromDigit() {
+        startSync(notifySince: nil)
+    }
+
+    private func startSync(notifySince: Date?) {
         guard !syncing else { return }
         guard transportReady, transportAttested else {
             notice = "Connect to the SIM phone first"
@@ -246,6 +267,7 @@ final class SmsStore: ObservableObject {
         notice = nil
         syncOffset = 0
         syncReceived = 0
+        syncNotifySince = notifySince
         enqueue("SIMS")
         requestNextPage()
     }
@@ -323,9 +345,11 @@ final class SmsStore: ObservableObject {
         // still awaiting its reply; it must not clear the in-flight timer.
         if envelope.t == "recv" {
             if let message = envelope.msg {
-                mergeFromDigit([message])
-                notice = "New message from \(message.address)"
-                SmsNotifier.shared.post(message)
+                let added = mergeFromDigit([message])
+                if added.contains(where: { $0.id == message.id }) {
+                    notice = "New message from \(message.address)"
+                    SmsNotifier.shared.post(message)
+                }
             }
             return
         }
@@ -343,7 +367,7 @@ final class SmsStore: ObservableObject {
                 notice = "SIM phone: \(err)"
                 syncing = false
             } else {
-                mergeFromDigit(page)
+                mergeFromDigit(page, notifySince: syncNotifySince)
                 syncReceived += page.count
                 syncOffset += page.count
                 if syncing && !page.isEmpty &&
@@ -412,8 +436,9 @@ final class SmsStore: ObservableObject {
         pump()
     }
 
-    private func mergeFromDigit(_ incoming: [SmsMessage]) {
-        guard !incoming.isEmpty else { return }
+    @discardableResult
+    private func mergeFromDigit(_ incoming: [SmsMessage], notifySince: Date? = nil) -> [SmsMessage] {
+        guard !incoming.isEmpty else { return [] }
         // A real provider thread id arriving for an address whose only messages
         // were optimistic sends (negative synthetic thread) adopts the bubble.
         var realThreadByAddress: [String: Int] = [:]
@@ -431,22 +456,32 @@ final class SmsStore: ObservableObject {
         }
         var byID: [Int: SmsMessage] = [:]
         for m in messages { byID[m.id] = m }
+        var newlyAdded: [SmsMessage] = []
         for var m in incoming {
             if deletedIDs.contains(m.id) { continue }
             if let existing = byID[m.id] {
                 // Keep our local read state if we already marked it read.
                 if existing.read == true { m.read = true }
+            } else {
+                newlyAdded.append(m)
             }
             byID[m.id] = m
         }
         messages = byID.values.sorted { ($0.ts ?? 0) > ($1.ts ?? 0) }
         save()
+        if let since = notifySince {
+            for m in newlyAdded where m.incoming && !(m.read ?? false) && m.date > since {
+                if !m.address.isEmpty { SmsNotifier.shared.post(m) }
+            }
+        }
+        return newlyAdded
     }
 
     private func finishSync() {
         syncing = false
         lastSyncAt = Date()
         pagesLeft = 0
+        syncNotifySince = nil
         notice = syncReceived > 0 ? "Synced \(syncReceived) message\(syncReceived == 1 ? "" : "s")" : "Already up to date"
     }
 }
@@ -471,9 +506,15 @@ extension SmsStore: DigitBleLinkDelegate {
         self.attested = attested
         if !attested {
             syncing = false
-        } else if sims.isEmpty && !inFlight && queue.isEmpty {
-            enqueue("SIMS")
+            return
         }
+        guard !syncing, !inFlight, queue.isEmpty else { return }
+        let previous = lastLinkUpAt
+        lastLinkUpAt = Date()
+        // Pull missed SMS after every reconnect (the Digit pushes recv once,
+        // so an event sent while the BLE link was down would otherwise be lost).
+        // Notify only messages newer than the previous successful connection.
+        startSync(notifySince: previous == .distantPast ? nil : previous)
     }
 
     func digitLink(_ link: DigitBleLink, line: String) {

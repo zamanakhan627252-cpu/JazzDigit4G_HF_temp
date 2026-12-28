@@ -452,6 +452,10 @@ final class DigitBleLink: NSObject {
 
 extension DigitBleLink: CBCentralManagerDelegate {
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        // CoreBluetooth can invoke this during CBCentralManager init, before
+        // the assignment in start() has stored the instance; keep a reference
+        // so reconnect() can use it immediately (state restoration path).
+        if self.central == nil { self.central = central }
         dmLog("central.state=\(central.state.rawValue)")
         switch central.state {
         case .poweredOn:
@@ -465,6 +469,7 @@ extension DigitBleLink: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        if self.central == nil { self.central = central }
         let restored = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] ?? []
         dmLog("restore.count=\(restored.count)")
         guard let first = restored.first else {
@@ -550,9 +555,15 @@ extension DigitBleLink: CBCentralManagerDelegate {
         self.peripheral = nil
         delegate?.digitLink(self, ready: false)
         let gen = nextGen()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            guard let self, gen == self.attemptGen, !self.userStopped, !self.isUp else { return }
-            self.reconnect()
+        if UIApplication.shared.applicationState == .active {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                guard let self, gen == self.attemptGen, !self.userStopped, !self.isUp else { return }
+                self.reconnect()
+            }
+        } else {
+            // Do not depend on a delayed main-queue block while suspended:
+            // arm the background pending connect immediately.
+            reconnect()
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
             guard let self, gen == self.attemptGen, !self.userStopped, !self.isUp,
@@ -587,6 +598,11 @@ extension DigitBleLink: CBCentralManagerDelegate {
         txChar = nil
         guard !userStopped else { return }
         connectFailures += 1
+        if UIApplication.shared.applicationState != .active {
+            dmLog("connect.pending retry in background (failure \(connectFailures))")
+            connect(peripheral)
+            return
+        }
         let delay = min(pow(2.0, Double(max(0, connectFailures - 1))), 15.0)
         dmLog("connect.retry in \(Int(delay))s (failure \(connectFailures))")
         let gen = nextGen()
