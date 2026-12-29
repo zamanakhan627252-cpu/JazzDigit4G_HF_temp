@@ -542,6 +542,7 @@ final class BleLink: NSObject {
         if let p = peripheral, p.state == .connecting,
            let started = connectStartedAt,
            Date().timeIntervalSince(started) < BleLink.connectTimeout {
+            beginBackgroundReconnectWindow()
             return
         }
         nextGen()
@@ -556,6 +557,7 @@ final class BleLink: NSObject {
             central?.cancelPeripheralConnection(p)
         }
         reconnect()
+        beginBackgroundReconnectWindow()
     }
 
     private func recoverStaleLink() {
@@ -1187,6 +1189,7 @@ extension BleLink: CBCentralManagerDelegate {
                 return
             }
             reconnect()
+            beginBackgroundReconnectWindow()
         case .poweredOff, .unauthorized, .unsupported:
             delegate?.bleLink(self, ready: false)
         default: break
