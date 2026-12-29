@@ -463,6 +463,12 @@ final class BleLink: NSObject {
     private static let connectTimeout: TimeInterval = 3.5
     private var fastReconnectTimer: Timer?
     private var fastReconnectUntil = Date.distantPast
+    /// A background disconnect wakes the app for a short window. Keep retrying
+    /// there with a background task instead of leaving one un-timed-out
+    /// CoreBluetooth connect pending forever if it silently fails.
+    private var bgReconnectTask: UIBackgroundTaskIdentifier = .invalid
+    private var bgReconnectTimer: Timer?
+    private var bgReconnectDeadline = Date.distantPast
     private var forceResubscribe = false
     private var lastRxAt = Date.distantPast
     /// Bumped for every new connection attempt / connection state change. All
@@ -752,6 +758,80 @@ final class BleLink: NSObject {
         fastReconnectTimer = nil
     }
 
+    /// Bounded background reconnect loop. Active only after a background wake
+    /// (e.g. didDisconnect while the app is suspended); renews the pending
+    /// CoreBluetooth connect every 2 s for ~28 s, then falls back to a
+    /// BGAppRefreshTask and the normal pending connect.
+    private func beginBackgroundReconnectWindow() {
+        guard UIApplication.shared.applicationState != .active else { return }
+        guard bgReconnectTask == .invalid else { return }
+        bgReconnectDeadline = Date().addingTimeInterval(28)
+        bgReconnectTask = UIApplication.shared.beginBackgroundTask(withName: "PhoneRelay BLE reconnect") { [weak self] in
+            self?.endBackgroundReconnectWindow(expired: true)
+        }
+        prbleLog("bg.reconnect window start")
+        bgReconnectTimer?.invalidate()
+        let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
+            self?.backgroundReconnectTick()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        bgReconnectTimer = timer
+        backgroundReconnectTick()
+    }
+
+    private func backgroundReconnectTick() {
+        if isUp {
+            endBackgroundReconnectWindow(expired: false)
+            return
+        }
+        if Date() >= bgReconnectDeadline {
+            endBackgroundReconnectWindow(expired: true)
+            return
+        }
+        if let p = peripheral {
+            if p.state == .connecting {
+                let age = connectStartedAt.map { Date().timeIntervalSince($0) } ?? 99
+                if age > 3.0 {
+                    prbleLog("bg.retry stale connect age=\(String(format: "%.1f", age))")
+                    nextGen()
+                    connectTimeoutTimer?.invalidate(); connectTimeoutTimer = nil
+                    connectStartedAt = nil
+                    stopFastAttach()
+                    peripheral = nil; rxChar = nil; txChar = nil
+                    central?.cancelPeripheralConnection(p)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                        guard let self, !self.isUp, self.peripheral == nil else { return }
+                        _ = self.connectKnown() || self.attachToConnected()
+                    }
+                }
+            } else if p.state == .disconnected {
+                connectStartedAt = Date()
+                central?.connect(p, options: nil)
+            }
+            return
+        }
+        if attachToConnected() { return }
+        if connectKnown() { return }
+    }
+
+    private func endBackgroundReconnectWindow(expired: Bool) {
+        bgReconnectTimer?.invalidate()
+        bgReconnectTimer = nil
+        if bgReconnectTask != .invalid {
+            let task = bgReconnectTask
+            bgReconnectTask = .invalid
+            UIApplication.shared.endBackgroundTask(task)
+        }
+        guard expired else { return }
+        prbleLog("bg.reconnect window expired up=\(isUp)")
+        if !isUp {
+            // Keep a pending connect armed for CoreBluetooth wake/restoration
+            // and ask the system to wake us later for another retry.
+            if peripheral == nil { _ = connectKnown() }
+            PhoneRelayAppDelegate.scheduleBleRefresh()
+        }
+    }
+
     /// Reconnect directly to the last-known peripheral identifier. Unlike a
     /// scan, this is allowed while the app is in the background (iOS forbids
     /// scanning without a service filter there), so the relay recovers after a
@@ -935,6 +1015,7 @@ final class BleLink: NSObject {
         guard gen == attemptGen, !isUp else { return }
         guard UIApplication.shared.applicationState == .active else {
             prbleLog("connect.pending kept alive in background")
+            beginBackgroundReconnectWindow()
             return
         }
         guard let p = peripheral, p.state == .connecting else { return }
@@ -1244,6 +1325,7 @@ extension BleLink: CBCentralManagerDelegate {
             // In the background, arm the pending connect synchronously; a
             // delayed main-queue block may never run once iOS suspends us.
             reconnect()
+            beginBackgroundReconnectWindow()
         }
         // If the direct reconnect does not take (address rotated), rescan.
         // In the background keep the pending connect alive instead: iOS cannot
@@ -1298,6 +1380,7 @@ extension BleLink: CBCentralManagerDelegate {
         if UIApplication.shared.applicationState != .active {
             prbleLog("connect.pending retry in background (failure \(connectFailures))")
             connect(peripheral)
+            beginBackgroundReconnectWindow()
             return
         }
         if Date() < fastReconnectUntil {
@@ -1386,6 +1469,7 @@ extension BleLink: CBPeripheralDelegate {
         }
         if characteristic.isNotifying {
             if needsRepair { prbleLog("pairing.repair success") }
+            endBackgroundReconnectWindow(expired: false)
             needsRepair = false
             repairAttempts = 0
             forceResubscribe = false
