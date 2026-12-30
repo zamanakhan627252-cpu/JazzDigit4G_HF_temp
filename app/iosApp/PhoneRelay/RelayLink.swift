@@ -826,6 +826,10 @@ final class BleLink: NSObject {
     }
 
     private func backgroundReconnectTick() {
+        if UIApplication.shared.applicationState == .active {
+            endBackgroundReconnectWindow(expired: false)
+            return
+        }
         if isUp {
             endBackgroundReconnectWindow(expired: false)
             return
@@ -908,7 +912,7 @@ final class BleLink: NSObject {
         guard expired else { return }
         prbleLog("bg.reconnect window expired up=\(isUp)")
         bgStuckTicks = 0
-        if !isUp && !needsRepair {
+        if !isUp && !needsRepair && UIApplication.shared.applicationState != .active {
             // Drop a stuck connected-but-not-notifying handle so a fresh
             // pending connect is armed before the app suspends.
             if let p = peripheral, p.state == .connected {
