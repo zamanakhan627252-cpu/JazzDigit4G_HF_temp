@@ -61,11 +61,6 @@
         <string>remote-notification</string>
         <string>bluetooth-central</string>
         <string>bluetooth-peripheral</string>
-        <string>fetch</string>
-    </array>
-    <key>BGTaskSchedulerPermittedIdentifiers</key>
-    <array>
-        <string>com.labnexus.phonerelay.ble.refresh</string>
     </array>
     <key>NSBluetoothAlwaysUsageDescription</key>
     <string>PhoneRelay uses Bluetooth to reach your SIM phone directly, so calls and call controls still work when there is no Wi-Fi or internet.</string>
