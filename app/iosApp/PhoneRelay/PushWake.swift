@@ -23,6 +23,10 @@ final class PhoneRelayAppDelegate: NSObject, UIApplicationDelegate {
     /// Ask iOS to wake the app later for another BLE reconnect attempt after a
     /// background disconnect could not be recovered in the ~30 s window.
     static func scheduleBleRefresh() {
+        guard !RelayLinkManager.shared.needsPairingRepair else {
+            prbleLog("bg.refresh skip (needs pairing repair)")
+            return
+        }
         let request = BGAppRefreshTaskRequest(identifier: bleRefreshIdentifier)
         request.earliestBeginDate = Date(timeIntervalSinceNow: 60)
         do {
@@ -43,6 +47,11 @@ final class PhoneRelayAppDelegate: NSObject, UIApplicationDelegate {
             if !ok { PhoneRelayAppDelegate.scheduleBleRefresh() }
         }
         task.expirationHandler = { finish(false) }
+        if RelayLinkManager.shared.needsPairingRepair {
+            prbleLog("bg.refresh skip (needs pairing repair)")
+            finish(true)
+            return
+        }
         // BGTask handlers can run before the main run loop is fully active;
         // hop to main so the central/UIApplication state is valid.
         DispatchQueue.main.async {
