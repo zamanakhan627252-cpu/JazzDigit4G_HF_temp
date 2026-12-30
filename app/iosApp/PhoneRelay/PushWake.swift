@@ -35,7 +35,6 @@ final class PhoneRelayAppDelegate: NSObject, UIApplicationDelegate {
 
     private func handleBleRefresh(_ task: BGTask) {
         prbleLog("bg.refresh run")
-        RelayLinkManager.shared.wake()
         var finished = false
         let finish: (Bool) -> Void = { ok in
             guard !finished else { return }
@@ -44,7 +43,12 @@ final class PhoneRelayAppDelegate: NSObject, UIApplicationDelegate {
             if !ok { PhoneRelayAppDelegate.scheduleBleRefresh() }
         }
         task.expirationHandler = { finish(false) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+        // BGTask handlers can run before the main run loop is fully active;
+        // hop to main so the central/UIApplication state is valid.
+        DispatchQueue.main.async {
+            RelayLinkManager.shared.wake()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) {
             let up = RelayLinkManager.shared.isReady
             if up { prbleLog("bg.refresh connected") }
             finish(up)

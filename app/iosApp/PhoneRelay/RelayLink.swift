@@ -469,6 +469,7 @@ final class BleLink: NSObject {
     private var bgReconnectTask: UIBackgroundTaskIdentifier = .invalid
     private var bgReconnectTimer: Timer?
     private var bgReconnectDeadline = Date.distantPast
+    private var bgStuckTicks = 0
     private var forceResubscribe = false
     private var lastRxAt = Date.distantPast
     /// Bumped for every new connection attempt / connection state change. All
@@ -772,6 +773,7 @@ final class BleLink: NSObject {
             self?.endBackgroundReconnectWindow(expired: true)
         }
         prbleLog("bg.reconnect window start")
+        bgStuckTicks = 0
         bgReconnectTimer?.invalidate()
         let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
             self?.backgroundReconnectTick()
@@ -792,6 +794,7 @@ final class BleLink: NSObject {
         }
         if let p = peripheral {
             if p.state == .connecting {
+                bgStuckTicks = 0
                 let age = connectStartedAt.map { Date().timeIntervalSince($0) } ?? 99
                 if age > 3.0 {
                     prbleLog("bg.retry stale connect age=\(String(format: "%.1f", age))")
@@ -807,11 +810,37 @@ final class BleLink: NSObject {
                     }
                 }
             } else if p.state == .disconnected {
+                bgStuckTicks = 0
                 connectStartedAt = Date()
                 central?.connect(p, options: nil)
+            } else if p.state == .connected {
+                // GATT connected but subscription/notification still not up:
+                // re-drive discovery/CCCD, and if it stays stuck replace the
+                // handle instead of sitting idle until the window expires.
+                bgStuckTicks += 1
+                if rxChar == nil || txChar == nil {
+                    p.discoverServices([BleLink.serviceUUID])
+                } else if let tx = txChar, !tx.isNotifying {
+                    p.setNotifyValue(true, for: tx)
+                }
+                if bgStuckTicks >= 3 {
+                    prbleLog("bg.retry connected-not-ready -> fresh connect")
+                    nextGen()
+                    connectTimeoutTimer?.invalidate(); connectTimeoutTimer = nil
+                    connectStartedAt = nil
+                    stopFastAttach()
+                    notifyRetryTimer?.invalidate(); notifyRetryTimer = nil
+                    peripheral = nil; rxChar = nil; txChar = nil
+                    central?.cancelPeripheralConnection(p)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                        guard let self, !self.isUp, self.peripheral == nil else { return }
+                        _ = self.connectKnown() || self.attachToConnected()
+                    }
+                }
             }
             return
         }
+        bgStuckTicks = 0
         if attachToConnected() { return }
         if connectKnown() { return }
     }
@@ -826,7 +855,18 @@ final class BleLink: NSObject {
         }
         guard expired else { return }
         prbleLog("bg.reconnect window expired up=\(isUp)")
+        bgStuckTicks = 0
         if !isUp {
+            // Drop a stuck connected-but-not-notifying handle so a fresh
+            // pending connect is armed before the app suspends.
+            if let p = peripheral, p.state == .connected {
+                nextGen()
+                connectTimeoutTimer?.invalidate(); connectTimeoutTimer = nil
+                stopFastAttach()
+                notifyRetryTimer?.invalidate(); notifyRetryTimer = nil
+                peripheral = nil; rxChar = nil; txChar = nil
+                central?.cancelPeripheralConnection(p)
+            }
             // Keep a pending connect armed for CoreBluetooth wake/restoration
             // and ask the system to wake us later for another retry.
             if peripheral == nil { _ = connectKnown() }
@@ -1280,6 +1320,12 @@ extension BleLink: CBCentralManagerDelegate {
             self.connectTimeoutTimer = nil
             self.connectStartedAt = nil
             self.central?.cancelPeripheralConnection(p)
+            // In the background the delayed reconnect below will not run once
+            // iOS suspends us; arm a fresh pending connect right now and keep
+            // the background retry window alive.
+            if UIApplication.shared.applicationState != .active {
+                self.beginBackgroundReconnectWindow()
+            }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
                 guard let self, !self.isUp else { return }
                 self.reconnect()
