@@ -151,7 +151,7 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
     /// the background and the BLE link still needs recovery. Once ready and
     /// attested (or while foreground/on Wi-Fi), stop it to save battery.
     private func updateKeepAlive(reason: String) {
-        let background = UIApplication.shared.applicationState != .active
+        let background = UIApplication.shared.applicationState == .background
         let needed = background
             && RelayLinkMode.current == .bluetooth
             && !(isReady && isAttested)

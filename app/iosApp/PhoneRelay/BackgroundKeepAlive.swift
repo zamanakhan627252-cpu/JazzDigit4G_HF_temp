@@ -54,7 +54,7 @@ final class BackgroundKeepAlive {
     }
 
     private var isBackground: Bool {
-        UIApplication.shared.applicationState != .active
+        UIApplication.shared.applicationState == .background
     }
 
     private func startIfPossible(reason: String) {
