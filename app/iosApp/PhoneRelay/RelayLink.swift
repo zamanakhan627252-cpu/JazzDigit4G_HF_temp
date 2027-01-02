@@ -130,19 +130,49 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
     private override init() {
         super.init()
         ble.delegate = self
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(appLifecycleChanged),
+                       name: UIApplication.didEnterBackgroundNotification, object: nil)
+        nc.addObserver(self, selector: #selector(appLifecycleChanged),
+                       name: UIApplication.willEnterForegroundNotification, object: nil)
+        nc.addObserver(self, selector: #selector(appLifecycleChanged),
+                       name: UIApplication.didBecomeActiveNotification, object: nil)
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func appLifecycleChanged() {
+        updateKeepAlive(reason: "app-lifecycle")
+    }
+
+    /// Keep the app alive with the silent audio keep-alive only while it is in
+    /// the background and the BLE link still needs recovery. Once ready and
+    /// attested (or while foreground/on Wi-Fi), stop it to save battery.
+    private func updateKeepAlive(reason: String) {
+        let background = UIApplication.shared.applicationState != .active
+        let needed = background
+            && RelayLinkMode.current == .bluetooth
+            && !(isReady && isAttested)
+            && !ble.requiresPairingRepair
+        BackgroundKeepAlive.shared.setNeeded(needed, reason: reason)
     }
 
     func start() {
         prbleLog("manager.start mode=\(RelayLinkMode.current.rawValue)")
         ble.start()
+        updateKeepAlive(reason: "manager-start")
     }
     /// Background APNs wake: force an immediate BLE reconnect attempt.
     func wake() {
         prbleLog("manager.wake")
         ble.wake()
+        updateKeepAlive(reason: "manager-wake")
     }
     func appActivated() {
         ble.appActivated()
+        updateKeepAlive(reason: "app-activated")
     }
 
     /// Called by PhoneModel after a call ends / CallKit audio deactivates so the
@@ -160,6 +190,7 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
         if isReady && !isAttested {
             beginAttestationWithRetry()
         }
+        updateKeepAlive(reason: "call-ended")
     }
     func stop() {
         prbleLog("manager.stop")
@@ -173,6 +204,8 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
         skipAttestUntil = nil
         ble.stop()
         isReady = false
+        isAttested = false
+        updateKeepAlive(reason: "manager-stop")
     }
 
     @discardableResult
@@ -349,6 +382,7 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
         skipAttestUntil = nil
         attestNonces.removeAll()
         flushPending()
+        updateKeepAlive(reason: "attested")
         delegate?.relayLink(self, attestation: fields)
     }
 
@@ -367,6 +401,7 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
         let wasReady = isReady
         isReady = ready
         if !ready { isAttested = false }
+        updateKeepAlive(reason: "ready-\(ready)")
         delegate?.relayLink(self, ready: ready)
         if ready && !wasReady {
             // Tell the Digit this is iOS before HFKEEP: it then keeps the
@@ -380,6 +415,7 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
                 isAttested = true
                 attestNonces.removeAll()
                 flushPending()
+                updateKeepAlive(reason: "attest-skip")
                 ping()
                 return
             }
@@ -391,6 +427,7 @@ final class RelayLinkManager: NSObject, ObservableObject, BleLinkDelegate {
     }
 
     func bleLinkNeedsRepair(_ link: BleLink, message: String) {
+        updateKeepAlive(reason: "needs-repair")
         delegate?.relayLinkNeedsRepair(self, message: message)
     }
 
@@ -493,6 +530,9 @@ final class BleLink: NSObject {
 
     /// Identifier of the currently tracked peripheral (for per-pairing prompts).
     var peripheralID: String? { peripheral?.identifier.uuidString }
+    /// Pairing repair needs a foreground scan; don't keep the app alive in the
+    /// background for a repair that cannot complete until the user opens it.
+    var requiresPairingRepair: Bool { needsRepair }
 
     // MARK: lifecycle
 
@@ -1273,13 +1313,11 @@ extension BleLink: CBCentralManagerDelegate {
                 self.reconnect()
             }
         } else {
-            // Background: keep the stable 224 behaviour: a bounded connect
-            // timeout plus exponential backoff on failure recovers a dropped
-            // link while the app is still alive in the background.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-                guard let self, gen == self.attemptGen, !self.isUp else { return }
-                self.reconnect()
-            }
+            // Background: arm the CoreBluetooth pending connect immediately,
+            // before iOS can suspend us. The manager's keep-alive audio keeps
+            // the 20 s timeout/backoff timers running until recovery completes.
+            prbleLog("disconnect in background -> arm pending connect now")
+            reconnect()
         }
         // If the direct reconnect does not take (address rotated), rescan.
         // In the background keep the pending connect alive instead: iOS cannot

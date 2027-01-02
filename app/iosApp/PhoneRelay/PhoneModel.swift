@@ -371,7 +371,9 @@ final class PhoneModel: ObservableObject {
     /// True while a LAN call is in progress (mute/speaker/end route to it).
     @Published private(set) var lanActive = false
     /// True while a call is carried over the Bluetooth link to the Digit.
-    @Published private(set) var bleActive = false
+    @Published private(set) var bleActive = false {
+        didSet { BackgroundKeepAlive.shared.setCallAudioActive(bleActive) }
+    }
     private var bleCallNumber: String?
     private var bleEngine: AVAudioEngine?
     private var blePlayer: AVAudioPlayerNode?
